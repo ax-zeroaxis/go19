@@ -9,3 +9,6 @@ test('candidate coordinate conversion',()=>{assert.equal(candidateIndex({x:3,y:3
 
 import {packAnalysis,validateArchive} from './mini/review.mjs';
 test('analysis archive preserves typed engine arrays and incomplete positions',()=>{const a=packAnalysis({rootWinRate:.5,rootScoreLead:2,rootVisits:64,ownership:new Float32Array(361),policy:new Float32Array(362),moves:[{x:3,y:3,pv:['D16']}]},{best:60});const o={format:'go19-analysis',version:1,boardSize:19,rules:'chinese',komi:7.5,settings:{visits:64,backend:'wasm'},moves:[60],positions:[a,null],cursor:1};assert.deepEqual(validateArchive(JSON.parse(JSON.stringify(o))).positions,[a,null]);assert.throws(()=>validateArchive({...o,positions:[]}));assert.throws(()=>validateArchive({...o,positions:[{...a,ownership:[0]},null]}));});
+
+import {readFileSync} from 'node:fs';
+test('built-in historic game parses and replays all 180 moves',()=>{const d=parseSgf(readFileSync(new URL('./mini/alphago-game4.sgf',import.meta.url),'utf8'));assert.equal(d.moves.length,180);assert.equal(d.moves[77],162);let h=fresh();for(const [n,i] of d.moves.entries()){h=play(h,i);assert.ok(h,'illegal move '+(n+1));}assert.equal(h.board.filter(Boolean).length,167);});
