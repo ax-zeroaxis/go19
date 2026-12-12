@@ -11,3 +11,9 @@ Git + Node.js 24，首次联网。运行 npm test、npm run build、npm run serv
 Settings → Pages → Source → GitHub Actions。在 Actions 中运行 Build and deploy Go19。首次联网打开网页，等 AI 和缓存就绪后添加到主屏幕。iOS 可能清理缓存；需重新联网加载。WebGPU 不可用时可切换 WASM 或 CPU。
 
 上游：[Web KaTrain](https://github.com/Sir-Teo/web-katrain)（MIT）、[KataGo](https://github.com/lightvector/KataGo)（MIT）。构建保留上游许可及第三方声明。
+
+## 摆谱 / 复盘
+
+点击「摆谱 / 复盘」进入独立棋谱，黑白双方手动落子，不触发 AI 自动应手。可复制原对局、从空盘开始或导入 19 路 SGF 主线（支持普通交替落子和停一手，不支持让子、预置棋子及变例编辑；统一按中国规则分析，使用 SGF 贴目）。前后翻谱、滑动手数、从中间改着、导出完整主线。棋谱与原 AI 对局分开保存。
+
+「分析本手」比较落子前后两次 KataGo 局面搜索；「逐手分析全谱」按顺序搜索未分析局面，可停止并保留本次会话结果。评分从行棋方视角计算，目差损失每目扣 10 分，限制在 0–100；胜率变化另外显示，原局面推荐着法作为参考。评分为本应用自定义，非官方 KataGo 分数，低 visits 可能波动。搜索均在本机进行，整局分析耗时取决于设备和手数；重新打开页面需重新计算评分。

@@ -1,1 +1,1 @@
-{"name":"go19-local","version":"0.1.0","private":true,"type":"module","scripts":{"build":"node build.mjs","test":"node --test rules.test.mjs","serve":"node serve.mjs"},"engines":{"node":">=24"}}
+{"name":"go19-local","version":"0.1.0","private":true,"type":"module","scripts":{"build":"node build.mjs","test":"node --test rules.test.mjs review.test.mjs","serve":"node serve.mjs"},"engines":{"node":">=24"}}
