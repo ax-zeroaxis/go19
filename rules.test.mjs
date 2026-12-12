@@ -1,0 +1,8 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {fresh,play,group,area,sgf,toEngine,coords} from './mini/rules.mjs';const at=(x,y)=>y*19+x;
+test('alternate and occupied',()=>{const a=play(fresh(),0);assert.equal(a.turn,2);assert.equal(a.board[0],1);assert.equal(play(a,0),null);assert.equal(play(a,1).board[1],2);});
+test('capture single',()=>{let s=fresh();s.board[at(1,1)]=2;for(const i of [at(0,1),at(1,0),at(2,1)])s.board[i]=1;let a=play(s,at(1,2));assert.equal(a.board[at(1,1)],0);assert.equal(a.captures[1],1);assert.equal(s.board[at(1,1)],2);});
+test('multi capture',()=>{let s=fresh();s.board[at(0,0)]=s.board[at(1,0)]=2;s.board[at(0,1)]=s.board[at(2,0)]=1;let a=play(s,at(1,1));assert.equal(a.captures[1],2);});
+test('suicide',()=>{let s=fresh();s.board[1]=s.board[19]=2;assert.equal(play(s,0),null);assert.equal(s.board[0],0);});
+test('ko, pass',()=>{let s=fresh();for(const i of [at(0,1),at(2,1),at(1,0)])s.board[i]=1;for(const i of [at(1,1),at(0,2),at(2,2),at(1,3)])s.board[i]=2;const a=play(s,at(1,2));assert.equal(a.ko,at(1,1));assert.equal(play(a,at(1,1)),null);const b=play(a,-1);assert.equal(b.ko,-1);assert.equal(b.passes,1);assert.equal(play(b,-1).passes,2);});
+test('empty scoring, dead marks',()=>{let s=fresh();assert.deepEqual([area(s.board).black,area(s.board).white,area(s.board).neutral],[0,7.5,361]);s.board[0]=1;s.board[360]=2;assert.equal(area(s.board).neutral,359);assert.equal(area(s.board,[360]).black,361);});
+test('SGF and engine coordinates',()=>{const a=fresh(),b=play(a,at(3,15)),c=play(b,-1);assert.equal(toEngine(b.board)[15][3],'black');assert.equal(coords(at(3,15)),'D4');assert.match(sgf([a,b,c]),/;B\[dp\];W\[\]/);assert.equal(group(b.board,at(3,15)).libs.size,4);});
