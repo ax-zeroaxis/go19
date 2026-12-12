@@ -15,3 +15,25 @@ export function parseSgf(input){
 }
 
 export function candidateIndex(m){return m.x===-1&&m.y===-1?-1:Number.isInteger(m.x)&&Number.isInteger(m.y)&&m.x>=0&&m.x<19&&m.y>=0&&m.y<19?m.y*19+m.x:null;}
+
+function numericArray(v,n,min,max){if(!v||v.length!==n)return null;const a=Array.from(v);return a.every(x=>Number.isFinite(x)&&x>=min&&x<=max)?a:null;}
+
+export function packAnalysis(a,meta={}){
+ const number=x=>Number.isFinite(x)?x:null;
+ return {win:a.rootWinRate,lead:a.rootScoreLead,visits:number(a.rootVisits),best:meta.best??null,backend:meta.backend??null,model:meta.model??null,scoreStdev:number(a.rootScoreStdev),scoreSelfplay:number(a.rootScoreSelfplay),ownershipMode:a.ownershipMode??null,ownership:numericArray(a.ownership,361,-1,1),ownershipStdev:numericArray(a.ownershipStdev,361,0,2),policy:numericArray(a.policy,362,-1,1),candidates:(a.moves||[]).slice(0,50).map(m=>({x:m.x,y:m.y,order:number(m.order),winRate:number(m.winRate),scoreLead:number(m.scoreLead),scoreStdev:number(m.scoreStdev),visits:number(m.visits),prior:number(m.prior),pointsLost:number(m.pointsLost),winRateLost:number(m.winRateLost),pv:Array.isArray(m.pv)?m.pv.filter(x=>typeof x==='string').slice(0,100):[]})),warning:typeof a.engineWarning==='string'?a.engineWarning:null};
+}
+
+export function validateArchive(o){
+ if(!o||o.format!=='go19-analysis'||o.version!==1||o.boardSize!==19||o.rules!=='chinese'||!Number.isFinite(o.komi)||Math.abs(o.komi)>100)throw Error('不支持的分析文件格式');
+ if(!Array.isArray(o.moves)||o.moves.length>2000||!o.moves.every(i=>Number.isInteger(i)&&i>=-1&&i<361))throw Error('棋谱落点无效');
+ if(![16,32,64,128].includes(o.settings?.visits)||!['webgpu','wasm','cpu'].includes(o.settings?.backend))throw Error('分析设置无效');
+ if(!Array.isArray(o.positions)||o.positions.length!==o.moves.length+1)throw Error('局面数不匹配');
+ const positions=o.positions.map(a=>{
+  if(a===null)return null;
+  if(!a||!Number.isFinite(a.win)||a.win<0||a.win>1||!Number.isFinite(a.lead)||!(a.best===null||Number.isInteger(a.best)&&a.best>=-1&&a.best<361))throw Error('局面评估无效');
+  if(!Array.isArray(a.candidates)||a.candidates.length>50||!a.candidates.every(m=>m&&((m.x===-1&&m.y===-1)||(Number.isInteger(m.x)&&Number.isInteger(m.y)&&m.x>=0&&m.x<19&&m.y>=0&&m.y<19))&&Array.isArray(m.pv)&&m.pv.length<=100&&m.pv.every(x=>typeof x==='string')))throw Error('候选着法无效');
+  for(const [k,n,min,max] of [['ownership',361,-1,1],['ownershipStdev',361,0,2],['policy',362,-1,1]])if(a[k]!==null&&!numericArray(a[k],n,min,max))throw Error('分析数组无效：'+k);
+  return a;
+ });
+ return {...o,positions,cursor:Number.isInteger(o.cursor)?Math.max(0,Math.min(o.moves.length,o.cursor)):0};
+}
