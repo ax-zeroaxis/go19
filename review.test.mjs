@@ -28,3 +28,18 @@ test('calibration excludes target, needs independent games and refuses extrapola
  assert.equal(estimate({...s,meanLoss:99},refs,'test').closest,undefined);assert.equal(estimate(s,refs,'other').closest,undefined);
  assert.equal(addReference(refs,s,'test','2p').length,refs.length);
 });
+
+import {pickIndices,fitHuman,profiles} from './mini/human-strength.mjs';
+test('HumanSL samples are bounded, skip passes and preserve color',()=>{
+ assert.deepEqual(pickIndices([0,1,-1,3,4,5],1),[1,5]);
+ assert.deepEqual(pickIndices([0,1,-1,3,4,5],2),[2,4,6]);
+ assert.equal(pickIndices(Array(200).fill(1),1).length,50);
+ assert.equal(profiles('preaz')[0],'preaz_9d');
+});
+test('HumanSL fit reports profile grid peak, edge and near fits without false precision',()=>{
+ const row=[-4,-3,-1,-2,-5,-6,-7,-8,-9,-10];
+ assert.equal(fitHuman(Array(19).fill(row)),null);
+ const e=fitHuman(Array(20).fill(row));assert.equal(e.rank,'3d');assert.deepEqual(e.near,['3d']);
+ assert.equal(fitHuman(Array(20).fill([-1,-2,-3,-4,-5,-6,-7,-8,-9,-10])).edge,'strong');
+ assert.throws(()=>fitHuman(Array(20).fill([NaN])));
+});

@@ -1,6 +1,7 @@
 import {N,A,PASS,fresh,play,group,area,coords,toEngine,color,sgf} from './rules.mjs';
 import {gradeMove,parseSgf,candidateIndex,packAnalysis,validateArchive} from './review.mjs';
 import {performance,calibrationSample,addReference,estimate,rankLabels} from './strength.mjs';
+import {pickIndices,fitHuman,profiles as humanProfiles} from './human-strength.mjs';
 const $=id=>document.getElementById(id), canvas=$('board'), ctx=canvas.getContext('2d');
 const KEY='go19-v1';let history=[fresh()],human=1,dead=new Set(),result='',selected=null,worker=null,ready=false,busy=false,loading=false,seq=0,active=0,lastEval=null,message='',backendUsed='',timer=0,hint=null,searchMode='move';
 const settings=()=>({visits:$('visits').value,backend:$('backend').value,doubleTap:$('doubleTap').checked,showEval:$('showEval').checked});
@@ -48,6 +49,59 @@ const STRENGTH_KEY='go19-strength-reference-v1';
 let strengthRefs=[];try{const o=JSON.parse(localStorage.getItem(STRENGTH_KEY)||'[]');if(Array.isArray(o))strengthRefs=o.filter(r=>r&&typeof r.game==='string'&&typeof r.key==='string'&&typeof r.system==='string'&&rankLabels.includes(r.rank)&&Number.isFinite(r.meanLoss));}catch{}
 const strengthSettings=()=>({visits:Number($('visits').value),backend:$('backend').value});
 function strengthData(){const line=fullLine();return {moves:line.slice(1).map(h=>h.move.i),positions:line.map((_,n)=>cached(line,n))};}
+
+let humanUrl=null,humanResults=null,humanStatus='',humanJob=null;
+function cancelHuman(){
+ if(humanUrl){URL.revokeObjectURL(humanUrl);humanUrl=null;}
+ if(humanJob){humanJob=null;humanStatus='HumanSL 已停止，普通棋谱分析不受影响。';}
+}
+function humanGameKey(){return JSON.stringify([reviewKomi,fullLine().slice(1).map(h=>h.move.i)]);}
+function renderHuman(){
+ const era=$('humanEra').value,key=humanGameKey();
+ $('humanRun').disabled=busy||loading||!$('humanFile').files?.length||fullLine().length<2;
+ $('humanEra').disabled=busy;$('humanFile').disabled=busy;
+ $('humanStatus').textContent=humanStatus;
+ const r=humanResults?.key===key&&humanResults.era===era?humanResults:null;
+ for(const side of [1,2]){
+  const f=r?.fits[side],el=$('humanFit'+side);
+  if(!f){el.textContent=(side===1?'黑棋':'白棋')+'：'+(r?'样本不足（至少20个非停着）':'尚未分析');continue;}
+  const label=f.rank+(f.edge==='strong'?' 或更强（达到模型上界）':f.edge==='weak'?' 或更弱（达到模型下界）':'');
+  el.textContent=(side===1?'黑棋':'白棋')+' · 最吻合 '+label+' · '+f.moves+' 手\n接近峰值的已测档位（Δ log L ≤ 2）：'+f.near.join(' / ')+'\n各档相对 log L：'+f.curve.map(x=>x.rank+' '+x.relative.toFixed(1)).join('；');
+ }
+}
+function runHuman(){
+ if(!review||busy||loading)return;
+ const file=$('humanFile').files?.[0];if(!file)return;
+ const line=fullLine(),moves=line.slice(1).map(h=>h.move.i),era=$('humanEra').value;
+ const items=[...pickIndices(moves,1).map(n=>({side:1,n})),...pickIndices(moves,2).map(n=>({side:2,n}))];
+ if(items.filter(x=>x.side===1).length<20&&items.filter(x=>x.side===2).length<20){humanStatus='每方至少需要20个非停着。';renderHuman();return;}
+ if(file.size>160*1024*1024){humanStatus='模型文件超过160 MB，请选官方 HumanSL 权重。';renderHuman();return;}
+ stop();humanResults=null;searchMode='human';busy=true;humanUrl=URL.createObjectURL(file);
+ const job={key:humanGameKey(),era,items,at:0,rows:{1:[],2:[]}};humanJob=job;
+ humanStatus='正在加载 HumanSL 模型（首次较慢）…';render();
+ try{
+  const w=new Worker(new URL('../src/engine/katago/worker.ts',import.meta.url),{type:'module'});worker=w;
+  function fail(e){if(worker!==w||humanJob!==job)return;stop();humanStatus='HumanSL 未完成：'+String(e).slice(0,240)+'。可尝试 WASM 或电脑浏览器；普通分析仍可用。';render();}
+  function next(){
+   if(worker!==w||humanJob!==job)return;
+   if(job.at===items.length){
+    try{const fits={1:fitHuman(job.rows[1]),2:fitHuman(job.rows[2])};humanResults={version:1,key:job.key,era,fits};stop();humanStatus='HumanSL 分析完成。模型拟合不等于正式段位。';render();}catch(e){fail(e.message);}return;
+   }
+   const chunk=items.slice(job.at,job.at+4),id=++seq;active=id;
+   const positions=chunk.map(({n})=>{const h=line[n-1],i=moves[n-1];return {board:toEngine(h.board),previousBoard:n>=2?toEngine(line[n-2].board):undefined,previousPreviousBoard:n>=3?toEngine(line[n-3].board):undefined,currentPlayer:color(h.turn),moveHistory:line.slice(1,n).map(({move:{i,c}})=>({x:i===PASS?-1:i%N,y:i===PASS?-1:Math.floor(i/N),player:color(c)})),komi:reviewKomi,move:{x:i%N,y:Math.floor(i/N)}};});
+   clearTimeout(timer);timer=setTimeout(()=>fail('推理超时'),job.at?120000:300000);
+   w.onmessage=e=>{if(worker!==w||humanJob!==job)return;const m=e.data;if(m.type!=='katago:human_likelihood_result'||m.id!==id)return;clearTimeout(timer);if(!m.ok||!Array.isArray(m.logLikelihoods)||m.logLikelihoods.length!==chunk.length){fail(m.error||'模型没有返回有效结果');return;}
+    if(m.logLikelihoods.some(r=>!Array.isArray(r)||r.length!==humanProfiles(era).length||r.some(v=>!Number.isFinite(v)||v>1e-6))){fail('模型返回无效概率');return;}
+    chunk.forEach((x,i)=>job.rows[x.side].push(m.logLikelihoods[i]));job.at+=chunk.length;humanStatus='已计算 '+job.at+' / '+items.length+' 个着法（每手10种段位）';renderHuman();next();};
+   w.postMessage({type:'katago:human_likelihood',id,modelUrl,backend:$('backend').value,humanModelUrl:humanUrl,profiles:humanProfiles(era),positions,rules:'chinese',conservativePass:false});
+  }
+  w.onerror=e=>fail(e.message||'Worker 失败');w.onmessageerror=()=>fail('Worker 消息失败');next();
+ }catch(e){stop();humanStatus='HumanSL 未完成：'+e.message;render();}
+}
+$('humanRun').onclick=runHuman;
+$('humanEra').onchange=()=>{if(review){humanStatus='';renderHuman();}};
+$('humanFile').onchange=()=>{if(review){humanStatus='';renderHuman();}};
+
 function renderStrength(){
  const {moves,positions}=strengthData(),system=$('strengthSystem').value.trim(),settings=strengthSettings();
  const fmt=x=>x===null?'—':x.toFixed(2),pct=x=>x===null?'—':(x*100).toFixed(1)+'%';
@@ -71,7 +125,7 @@ function renderReview(){
   const line=fullLine(),n=history.length-1,a=cached(line,n),prev=n?cached(line,n-1):null,g=moveGrade(line,n);
   $('blackName').textContent='黑棋';$('whiteName').textContent='白棋';
   $('turn').textContent=n+' / '+(line.length-1)+' 手';
-  $('status').textContent=message||(busy?'正在分析第 '+reviewIndex+' 手后局面…':loading?'AI 正在加载，可稍后分析。':(s().turn===1?'黑':'白')+'棋落子 · '+(selected!==null?'已选 '+coords(selected):'自由摆谱'));
+  $('status').textContent=message||(busy?(searchMode==='human'?humanStatus:'正在分析第 '+reviewIndex+' 手后局面…'):loading?'AI 正在加载，可稍后分析。':(s().turn===1?'黑':'白')+'棋落子 · '+(selected!==null?'已选 '+coords(selected):'自由摆谱'));
   $('confirm').disabled=busy||selected===null;$('pass').disabled=busy;$('undo').disabled=busy||n===0;
   $('hint').disabled=busy;$('hint').textContent=reviewHint?'隐藏一选':'AI 一选';
   hint=reviewHint&&a?a.best:null;
@@ -89,7 +143,7 @@ function renderReview(){
   $('eval').hidden=true;
   const list=$('reviewMoves'),frag=document.createDocumentFragment();
   for(let i=1;i<line.length;i++){const b=document.createElement('button'),m=line[i].move,gr=moveGrade(line,i);b.type='button';b.className=i===n?'current':'';b.disabled=busy;b.textContent=i+' '+(m.c===1?'黑':'白')+' '+coords(m.i)+' · '+(gr?gr.score+'分 / '+gr.label:'—');b.onclick=()=>goReview(i);frag.append(b);}
-  list.replaceChildren(frag);renderStrength();draw();
+  list.replaceChildren(frag);renderStrength();renderHuman();draw();
 }
 
 function save(){try{if(review){localStorage.setItem(REVIEW_KEY,JSON.stringify({moves:fullLine().slice(1).map(h=>h.move.i),cursor:history.length-1,komi:reviewKomi}));return;}localStorage.setItem(KEY,JSON.stringify({moves:history.slice(1).map(h=>h.move.i),human,result,dead:[...dead],settings:settings()}));}catch{}}
@@ -98,7 +152,7 @@ let geom={pad:0,step:0,w:0};function draw(){const w=canvas.getBoundingClientRect
 const b=s().board,last=s().move?.i,score=(scoring()||result&&!result.endsWith('+R')&&s().passes>=2)?area(b,dead):null;for(let i=0;i<A;i++){const x=p(i%N),y=p(Math.floor(i/N));if(!b[i]){if(score?.owners[i]){ctx.fillStyle=score.owners[i]===1?'#2229':'#fff9';ctx.fillRect(x-step*.13,y-step*.13,step*.26,step*.26);}continue;}const r=step*.46;ctx.globalAlpha=dead.has(i)?.35:1;const g=ctx.createRadialGradient(x-r*.32,y-r*.38,r*.06,x,y,r);if(b[i]===1){g.addColorStop(0,'#585b56');g.addColorStop(.7,'#20221f');g.addColorStop(1,'#080a09');}else{g.addColorStop(0,'#fff');g.addColorStop(.7,'#f2f1e9');g.addColorStop(1,'#c3c0b4');}ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();ctx.strokeStyle=b[i]===1?'#121510':'#aaa79b';ctx.lineWidth=.5;ctx.stroke();ctx.globalAlpha=1;if(i===last){ctx.strokeStyle=b[i]===1?'#fff':'#353b32';ctx.lineWidth=1.4;ctx.beginPath();ctx.arc(x,y,step*.14,0,2*Math.PI);ctx.stroke();}if(dead.has(i)){ctx.strokeStyle='#a63d35';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(x-r*.6,y-r*.6);ctx.lineTo(x+r*.6,y+r*.6);ctx.moveTo(x+r*.6,y-r*.6);ctx.lineTo(x-r*.6,y+r*.6);ctx.stroke();}}if(selected!==null&&!b[selected]){const x=p(selected%N),y=p(Math.floor(selected/N));ctx.fillStyle=(review?s().turn:human)===1?'#1118':'#fffc';ctx.strokeStyle='#3e6650';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x,y,step*.44,0,Math.PI*2);ctx.fill();ctx.stroke();}if(hint!==null&&hint!==PASS&&!b[hint]&&!result&&!scoring()&&(review||s().turn===human)){const x=p(hint%N),y=p(Math.floor(hint/N));ctx.fillStyle='#277b47';ctx.strokeStyle='#fff8e7';ctx.lineWidth=1.7;ctx.beginPath();ctx.arc(x,y,step*.37,0,Math.PI*2);ctx.fill();ctx.stroke();ctx.font='bold '+Math.max(9,step*.48)+'px system-ui';ctx.fillStyle='#fff';ctx.fillText('1',x,y);}}
 function render(){renderGame();renderReview();}
 function renderGame(){const h=s(),isHuman=h.turn===human,can=ready&&!busy&&!loading&&!result&&!scoring()&&isHuman;$('blackName').textContent=human===1?'你':'KataGo';$('whiteName').textContent=human===2?'你':'KataGo';$('blackCaps').textContent='提子 '+h.captures[1];$('whiteCaps').textContent='提子 '+h.captures[2];$('turn').textContent='第 '+history.length+' 手';$('engine').textContent=loading?'模型加载中':ready?'本地 AI · '+backendUsed:'AI 未就绪';$('status').textContent=message||(result?'对局结束 · '+result:scoring()?'双方停一手。点击死棋棋块，确认数子。':loading?'正在加载及预热 KataGo 模型…':busy?(searchMode==='hint'?'正在计算 AI 一选…':'KataGo 正在思考…'):!ready?'请启动 AI。':isHuman?(selected!==null?'已选 '+coords(selected)+'，再次点击或确认落子。':'轮到你落子。'):'轮到 KataGo。');$('hint').disabled=!can;$('hint').textContent=hint!==null?'隐藏一选':'AI 一选';$('hintText').textContent=busy&&searchMode==='hint'?'正在分析…':hint!==null?'推荐：'+coords(hint):'查看当前局面的推荐落点';$('confirm').disabled=!can||selected===null;$('pass').disabled=!can;$('resign').disabled=!!result||scoring();$('undo').disabled=history.length===1&&!result;$('retry').disabled=loading||busy;$('scorePanel').hidden=!scoring();if(scoring()){const q=area(h.board,dead);$('scoreText').textContent='黑 '+q.black+' · 白 '+q.white+'（含贴目） · '+(q.lead>0?'黑领先':'白领先')+' '+Math.abs(q.lead)+' 目。请手动标记死棋，未确认前不作为最终结果。';}$('eval').hidden=!$('showEval').checked||!lastEval;if(lastEval)$('eval').textContent='上次 AI 搜索估计：黑方胜率 '+(lastEval.rootWinRate*100).toFixed(1)+'% · 黑方目差 '+Number(lastEval.rootScoreLead).toFixed(1)+' · '+(lastEval.rootVisits??'?')+' 次搜索';draw();}
-function stop(){reviewQueue=[];hint=null;searchMode='move';clearTimeout(timer);active=++seq;if(worker)worker.terminate();worker=null;busy=false;loading=false;ready=false;backendUsed='';}
+function stop(){cancelHuman();reviewQueue=[];hint=null;searchMode='move';clearTimeout(timer);active=++seq;if(worker)worker.terminate();worker=null;busy=false;loading=false;ready=false;backendUsed='';}
 function error(e){stop();message='AI 未完成：'+String(e).slice(0,190)+'。可重试或切换 WASM。';render();}
 const modelUrl=new URL('models/katago-small.bin.gz',new URL(import.meta.env.BASE_URL,location.href)).href;
 function init(){if(loading||ready)return;message='';loading=true;render();try{const w=new Worker(new URL('../src/engine/katago/worker.ts',import.meta.url),{type:'module'});worker=w;w.onmessage=e=>{if(worker!==w)return;const m=e.data;if(m.type==='katago:init_result'){clearTimeout(timer);if(!m.ok){error(m.error||'加载失败');return;}ready=true;loading=false;backendUsed=m.backend||'local';message='';render();maybeAI();}else if(m.type==='katago:analyze_result'&&m.id===active&&busy){clearTimeout(timer);busy=false;if(!m.ok||!m.analysis){error(m.error||'搜索失败');return;}backendUsed=m.backend||backendUsed;if(searchMode==='review'){const line=fullLine(),h=line[reviewIndex],a=m.analysis;if(!h||!Number.isFinite(a.rootWinRate)||!Number.isFinite(a.rootScoreLead)){error('无有效局面评估');return;}let best=null;for(const v of [...(a.moves||[])].sort((x,y)=>x.order-y.order)){const i=candidateIndex(v);if(i!==null&&play(h,i)){best=i;break;}}reviewCache.set(reviewKey(line,reviewIndex),packAnalysis(a,{best,backend:backendUsed,model:m.modelName}));message='';render();runReviewQueue();return;}lastEval=m.analysis;const moves=[...m.analysis.moves].sort((a,b)=>a.order-b.order);let chosen=null;for(const v of moves){const i=v.x<0&&v.y<0?PASS:v.x>=0&&v.x<N&&v.y>=0&&v.y<N&&Number.isInteger(v.x)&&Number.isInteger(v.y)?v.y*N+v.x:null;if(i!==null&&play(s(),i)){chosen=i;break;}}if(chosen===null){error('引擎未返回合法候选');return;}if(searchMode==='hint'){if(s().turn===human&&!result&&!scoring())hint=chosen;message='';render();return;}commit(chosen);}};w.onerror=e=>{if(worker===w)error(e.message||'Worker 加载失败');};w.onmessageerror=()=>{if(worker===w)error('Worker 消息无法读取');};timer=setTimeout(()=>error('模型加载超时'),180000);w.postMessage({type:'katago:init',modelUrl,backend:$('backend').value});}catch(e){error(e);}}
@@ -126,7 +180,7 @@ $('reviewCopy').onclick=()=>{if(!busy&&confirm('将原 AI 对局复制到摆谱�
 function downloadArchive(){
  const line=fullLine(),moves=line.slice(1).map(h=>h.move.i);
  const positions=line.map((_,n)=>{const a=cached(line,n);if(!a)return null;return {...a,turn:n,toPlay:color(line[n].turn),move:n?{index:line[n].move.i,coordinate:coords(line[n].move.i),color:color(line[n].move.c)}:null,grade:moveGrade(line,n)};});
- const data={format:'go19-analysis',version:1,createdAt:new Date().toISOString(),boardSize:N,rules:'chinese',komi:reviewKomi,settings:{visits:Number($('visits').value),backend:$('backend').value},perspective:{win:'black probability (0–1)',lead:'black score lead including komi',ownership:'row-major from top left, +1 black / -1 white',policy:'row-major, pass last, -1 illegal',candidateValues:'raw Web KaTrain engine values'},strength:{version:1,black:performance(moves,positions,1),white:performance(moves,positions,2)},moves,cursor:history.length-1,sgf:sgf(line,'',reviewKomi),positions};
+ const data={format:'go19-analysis',version:1,createdAt:new Date().toISOString(),boardSize:N,rules:'chinese',komi:reviewKomi,settings:{visits:Number($('visits').value),backend:$('backend').value},perspective:{win:'black probability (0–1)',lead:'black score lead including komi',ownership:'row-major from top left, +1 black / -1 white',policy:'row-major, pass last, -1 illegal',candidateValues:'raw Web KaTrain engine values'},strength:{version:1,black:performance(moves,positions,1),white:performance(moves,positions,2),humanSL:humanResults?.key===humanGameKey()?{version:1,era:humanResults.era,fits:humanResults.fits}:null},moves,cursor:history.length-1,sgf:sgf(line,'',reviewKomi),positions};
  const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='go19-analysis-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 }
 $('sampleGame').onclick=()=>{if(!review)return;try{const d=parseSgf("(;GM[1]FF[4]CA[UTF-8]SZ[19]RU[Chinese]KM[7.5]PB[AlphaGo]PW[Lee Sedol]DT[2016-03-13]RE[W+R]\n;B[pd];W[dp];B[cd];W[qp];B[op];W[oq];B[nq];W[pq];B[cn];W[fq];B[mp];W[po];B[iq];W[ec];B[hd];W[cg];B[ed];W[cj];B[dc];W[bp];B[nc];W[qi];B[ep];W[eo];B[dk];W[fp];B[ck];W[dj];B[ej];W[ei];B[fi];W[eh];B[fh];W[bj];B[fk];W[fg];B[gg];W[ff];B[gf];W[mc];B[md];W[lc];B[nb];W[id];B[hc];W[jg];B[pj];W[pi];B[oj];W[oi];B[ni];W[nh];B[mh];W[ng];B[mg];W[mi];B[nj];W[mf];B[li];W[ne];B[nd];W[mj];B[lf];W[mk];B[me];W[nf];B[lh];W[qj];B[kk];W[ik];B[ji];W[gh];B[hj];W[ge];B[he];W[fd];B[fc];W[ki];B[jj];W[lj];B[kh];W[jh];B[ml];W[nk];B[ol];W[ok];B[pk];W[pl];B[qk];W[nl];B[kj];W[ii];B[rk];W[om];B[pg];W[ql];B[cp];W[co];B[oe];W[rl];B[sk];W[rj];B[hg];W[ij];B[km];W[gi];B[fj];W[jl];B[kl];W[gl];B[fl];W[gm];B[ch];W[ee];B[eb];W[bg];B[dg];W[eg];B[en];W[fo];B[df];W[dh];B[im];W[hk];B[bn];W[if];B[gd];W[fe];B[hf];W[ih];B[bh];W[ci];B[ho];W[go];B[or];W[rg];B[dn];W[cq];B[pr];W[qr];B[rf];W[qg];B[qf];W[jc];B[gr];W[sf];B[se];W[sg];B[rd];W[bl];B[bk];W[ak];B[cl];W[hn];B[in];W[hp];B[fr];W[er];B[es];W[ds];B[ah];W[ai];B[kd];W[ie];B[kc];W[kb];B[gk];W[ib];B[qh];W[rh];B[qs];W[rs];B[oh];W[sl];B[of];W[sj];B[ni];W[nj];B[oo];W[jp])\n");loadSgf(d,'李世石 vs AlphaGo 第四局');}catch(e){importStatus='名局载入失败：'+e.message;render();}};

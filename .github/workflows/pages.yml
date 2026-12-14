@@ -26,7 +26,7 @@ jobs:
       - run: |
           REPO="${GITHUB_REPOSITORY#*/}"
           if [[ "$REPO" == *.github.io ]]; then BASE=/; else BASE="/$REPO/"; fi
-          node build.mjs --base="$BASE"
+          KATRAIN_REF=00f96b2139561fcf0995159194534cb16d2cbf6d node build.mjs --base="$BASE"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
