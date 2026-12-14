@@ -12,3 +12,19 @@ test('analysis archive preserves typed engine arrays and incomplete positions',(
 
 import {readFileSync} from 'node:fs';
 test('built-in historic game parses and replays all 180 moves',()=>{const d=parseSgf(readFileSync(new URL('./mini/alphago-game4.sgf',import.meta.url),'utf8'));assert.equal(d.moves.length,180);assert.equal(d.moves[77],162);let h=fresh();for(const [n,i] of d.moves.entries()){h=play(h,i);assert.ok(h,'illegal move '+(n+1));}assert.equal(h.board.filter(Boolean).length,167);});
+
+import {performance,calibrationSample,addReference,estimate} from './mini/strength.mjs';
+test('strength performance uses mover perspective, skips missing and separates top matches',()=>{
+ const m=[0,1,2,3],p=[{lead:0,win:.5,best:0},{lead:-2,win:.4,best:2},{lead:1,win:.6,best:2},null,{lead:0,win:.5}];
+ assert.equal(performance(m,p,1).meanLoss,2);assert.equal(performance(m,p,2).meanLoss,3);
+ assert.equal(performance(m,p,1).count,1);assert.equal(performance(m,p,1).top1,1);
+});
+test('calibration excludes target, needs independent games and refuses extrapolation',()=>{
+ const m=Array.from({length:100},(_,i)=>i),p=Array.from({length:101},(_,i)=>({lead:i%2?-1:0,win:.5,best:i,model:'test',backend:'cpu',visits:32}));
+ const s=calibrationSample(m,p,{visits:32,backend:'cpu'},7.5,1);assert.equal(s.meanLoss,1);
+ assert.equal(calibrationSample(m,p.slice(0,100),{visits:32,backend:'cpu'},7.5,1),null);
+ let refs=[];for(let i=0;i<3;i++){refs=addReference(refs,{...s,game:'a'+i,meanLoss:.9+i*.1},'test','5d');refs=addReference(refs,{...s,game:'b'+i,meanLoss:2+i*.1},'test','1d');}
+ refs=addReference(refs,s,'test','1p');assert.equal(estimate(s,refs,'test').closest,'5d');assert.deepEqual(estimate(s,refs,'test').matches,['5d']);
+ assert.equal(estimate({...s,meanLoss:99},refs,'test').closest,undefined);assert.equal(estimate(s,refs,'other').closest,undefined);
+ assert.equal(addReference(refs,s,'test','2p').length,refs.length);
+});

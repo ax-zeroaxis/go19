@@ -1,5 +1,6 @@
 import {N,A,PASS,fresh,play,group,area,coords,toEngine,color,sgf} from './rules.mjs';
 import {gradeMove,parseSgf,candidateIndex,packAnalysis,validateArchive} from './review.mjs';
+import {performance,calibrationSample,addReference,estimate,rankLabels} from './strength.mjs';
 const $=id=>document.getElementById(id), canvas=$('board'), ctx=canvas.getContext('2d');
 const KEY='go19-v1';let history=[fresh()],human=1,dead=new Set(),result='',selected=null,worker=null,ready=false,busy=false,loading=false,seq=0,active=0,lastEval=null,message='',backendUsed='',timer=0,hint=null,searchMode='move';
 const settings=()=>({visits:$('visits').value,backend:$('backend').value,doubleTap:$('doubleTap').checked,showEval:$('showEval').checked});
@@ -42,6 +43,27 @@ function runReviewQueue(){
   const line=fullLine();while(reviewQueue.length&&complete(line,reviewQueue[0]))reviewQueue.shift();
   if(reviewQueue.length){reviewIndex=reviewQueue.shift();startSearch('review');}else render();
 }
+
+const STRENGTH_KEY='go19-strength-reference-v1';
+let strengthRefs=[];try{const o=JSON.parse(localStorage.getItem(STRENGTH_KEY)||'[]');if(Array.isArray(o))strengthRefs=o.filter(r=>r&&typeof r.game==='string'&&typeof r.key==='string'&&typeof r.system==='string'&&rankLabels.includes(r.rank)&&Number.isFinite(r.meanLoss));}catch{}
+const strengthSettings=()=>({visits:Number($('visits').value),backend:$('backend').value});
+function strengthData(){const line=fullLine();return {moves:line.slice(1).map(h=>h.move.i),positions:line.map((_,n)=>cached(line,n))};}
+function renderStrength(){
+ const {moves,positions}=strengthData(),system=$('strengthSystem').value.trim(),settings=strengthSettings();
+ const fmt=x=>x===null?'—':x.toFixed(2),pct=x=>x===null?'—':(x*100).toFixed(1)+'%';
+ for(const side of [1,2]){
+  const p=performance(moves,positions,side),s=calibrationSample(moves,positions,settings,reviewKomi,side),e=estimate(s,strengthRefs,system);
+  $('strength'+side).textContent=(side===1?'黑棋':'白棋')+' · '+p.count+'/'+p.total+' 手已评分\n平均掉目 '+fmt(p.meanLoss)+' · 中位 '+fmt(p.medianLoss)+' · 90%分位 '+fmt(p.p90)+'\n综合评分 '+fmt(p.score)+' / 100 · AI一选吻合 '+pct(p.top1)+'（'+p.top1Count+'手）\n≥2目 '+p.bad2+' 手 · ≥3目 '+p.bad3+' 手 · ≥5目 '+p.bad5+' 手\n'+p.phases.filter(x=>x.count).map(x=>x.from+'–'+x.to+'手: '+fmt(x.meanLoss)+'目').join(' / ')+'\n'+(e.matches?.length?'参考段位：'+e.matches.join(' / ')+'；最近中位数 '+e.closest+'。':'段位：暂不确定。'+(e.closest?' 最近中位数 '+e.closest+'。':''))+'\n'+e.reason+(e.groups?.length?'\n参考组：'+e.groups.map(g=>g.rank+' ('+g.n+'盘，中位 '+fmt(g.median)+'目，10–90% '+fmt(g.lo)+'–'+fmt(g.hi)+')').join('；'):'');
+ }
+ $('strengthRefCount').textContent='本机参考库：'+strengthRefs.length+' 个棋手样本（所有设置）';
+ $('strengthAdd').disabled=busy||!calibrationSample(moves,positions,settings,reviewKomi,Number($('strengthSide').value))||!system;
+}
+function saveStrengthRefs(next){localStorage.setItem(STRENGTH_KEY,JSON.stringify(next));strengthRefs=next;}
+$('strengthRank').replaceChildren(...rankLabels.map(r=>{const o=document.createElement('option');o.value=r;o.textContent=r;return o;}));$('strengthRank').value='5d';
+$('strengthSystem').oninput=()=>{if(review)renderStrength();};$('strengthSide').onchange=()=>{if(review)renderStrength();};
+$('strengthAdd').onclick=()=>{if(!review||busy)return;try{const {moves,positions}=strengthData(),s=calibrationSample(moves,positions,strengthSettings(),reviewKomi,Number($('strengthSide').value));saveStrengthRefs(addReference(strengthRefs,s,$('strengthSystem').value,$('strengthRank').value));$('strengthStatus').textContent='参考样本已保存（同局同执子同体系更新而非重复计数）。';}catch(e){$('strengthStatus').textContent='保存失败：'+e.message;}renderStrength();};
+$('strengthClear').onclick=()=>{if(!confirm('清空本机全部实力参考样本？'))return;try{saveStrengthRefs([]);$('strengthStatus').textContent='参考库已清空。';}catch(e){$('strengthStatus').textContent=e.message;}if(review)renderStrength();};
+
 function renderReview(){
   $('mode').textContent=review?'返回 AI 对局':'摆谱 / 复盘';
   $('reviewPanel').hidden=!review;$('resign').hidden=review;$('new').hidden=review;
@@ -67,7 +89,7 @@ function renderReview(){
   $('eval').hidden=true;
   const list=$('reviewMoves'),frag=document.createDocumentFragment();
   for(let i=1;i<line.length;i++){const b=document.createElement('button'),m=line[i].move,gr=moveGrade(line,i);b.type='button';b.className=i===n?'current':'';b.disabled=busy;b.textContent=i+' '+(m.c===1?'黑':'白')+' '+coords(m.i)+' · '+(gr?gr.score+'分 / '+gr.label:'—');b.onclick=()=>goReview(i);frag.append(b);}
-  list.replaceChildren(frag);draw();
+  list.replaceChildren(frag);renderStrength();draw();
 }
 
 function save(){try{if(review){localStorage.setItem(REVIEW_KEY,JSON.stringify({moves:fullLine().slice(1).map(h=>h.move.i),cursor:history.length-1,komi:reviewKomi}));return;}localStorage.setItem(KEY,JSON.stringify({moves:history.slice(1).map(h=>h.move.i),human,result,dead:[...dead],settings:settings()}));}catch{}}
@@ -104,7 +126,7 @@ $('reviewCopy').onclick=()=>{if(!busy&&confirm('将原 AI 对局复制到摆谱�
 function downloadArchive(){
  const line=fullLine(),moves=line.slice(1).map(h=>h.move.i);
  const positions=line.map((_,n)=>{const a=cached(line,n);if(!a)return null;return {...a,turn:n,toPlay:color(line[n].turn),move:n?{index:line[n].move.i,coordinate:coords(line[n].move.i),color:color(line[n].move.c)}:null,grade:moveGrade(line,n)};});
- const data={format:'go19-analysis',version:1,createdAt:new Date().toISOString(),boardSize:N,rules:'chinese',komi:reviewKomi,settings:{visits:Number($('visits').value),backend:$('backend').value},perspective:{win:'black probability (0–1)',lead:'black score lead including komi',ownership:'row-major from top left, +1 black / -1 white',policy:'row-major, pass last, -1 illegal',candidateValues:'raw Web KaTrain engine values'},moves,cursor:history.length-1,sgf:sgf(line,'',reviewKomi),positions};
+ const data={format:'go19-analysis',version:1,createdAt:new Date().toISOString(),boardSize:N,rules:'chinese',komi:reviewKomi,settings:{visits:Number($('visits').value),backend:$('backend').value},perspective:{win:'black probability (0–1)',lead:'black score lead including komi',ownership:'row-major from top left, +1 black / -1 white',policy:'row-major, pass last, -1 illegal',candidateValues:'raw Web KaTrain engine values'},strength:{version:1,black:performance(moves,positions,1),white:performance(moves,positions,2)},moves,cursor:history.length-1,sgf:sgf(line,'',reviewKomi),positions};
  const url=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='go19-analysis-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 }
 $('sampleGame').onclick=()=>{if(!review)return;try{const d=parseSgf("(;GM[1]FF[4]CA[UTF-8]SZ[19]RU[Chinese]KM[7.5]PB[AlphaGo]PW[Lee Sedol]DT[2016-03-13]RE[W+R]\n;B[pd];W[dp];B[cd];W[qp];B[op];W[oq];B[nq];W[pq];B[cn];W[fq];B[mp];W[po];B[iq];W[ec];B[hd];W[cg];B[ed];W[cj];B[dc];W[bp];B[nc];W[qi];B[ep];W[eo];B[dk];W[fp];B[ck];W[dj];B[ej];W[ei];B[fi];W[eh];B[fh];W[bj];B[fk];W[fg];B[gg];W[ff];B[gf];W[mc];B[md];W[lc];B[nb];W[id];B[hc];W[jg];B[pj];W[pi];B[oj];W[oi];B[ni];W[nh];B[mh];W[ng];B[mg];W[mi];B[nj];W[mf];B[li];W[ne];B[nd];W[mj];B[lf];W[mk];B[me];W[nf];B[lh];W[qj];B[kk];W[ik];B[ji];W[gh];B[hj];W[ge];B[he];W[fd];B[fc];W[ki];B[jj];W[lj];B[kh];W[jh];B[ml];W[nk];B[ol];W[ok];B[pk];W[pl];B[qk];W[nl];B[kj];W[ii];B[rk];W[om];B[pg];W[ql];B[cp];W[co];B[oe];W[rl];B[sk];W[rj];B[hg];W[ij];B[km];W[gi];B[fj];W[jl];B[kl];W[gl];B[fl];W[gm];B[ch];W[ee];B[eb];W[bg];B[dg];W[eg];B[en];W[fo];B[df];W[dh];B[im];W[hk];B[bn];W[if];B[gd];W[fe];B[hf];W[ih];B[bh];W[ci];B[ho];W[go];B[or];W[rg];B[dn];W[cq];B[pr];W[qr];B[rf];W[qg];B[qf];W[jc];B[gr];W[sf];B[se];W[sg];B[rd];W[bl];B[bk];W[ak];B[cl];W[hn];B[in];W[hp];B[fr];W[er];B[es];W[ds];B[ah];W[ai];B[kd];W[ie];B[kc];W[kb];B[gk];W[ib];B[qh];W[rh];B[qs];W[rs];B[oh];W[sl];B[of];W[sj];B[ni];W[nj];B[oo];W[jp])\n");loadSgf(d,'李世石 vs AlphaGo 第四局');}catch(e){importStatus='名局载入失败：'+e.message;render();}};
