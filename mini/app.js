@@ -189,7 +189,7 @@ $('finish').onclick=()=>{if(!scoring())return;const v=area(s().board,dead).lead;
 $('resume').onclick=()=>{if(!scoring())return;hint=null;while(history.length>1&&s().move?.i===PASS)history.pop();dead.clear();selected=null;message='';save();render();if(!ready)init();else maybeAI();};
 $('new').onclick=()=>{if(history.length>1&&!confirm('开始新对局？当前棋谱将被替换。'))return;if(busy||loading)stop();history=[fresh()];hint=null;human=Number($('human').value);result='';dead.clear();selected=null;lastEval=null;message='';save();render();if(!ready)init();else maybeAI();};
 $('retry').onclick=()=>{stop();init();};$('backend').onchange=()=>{save();stop();init();};for(const k of ['visits','doubleTap','showEval'])$(k).onchange=()=>{if(review&&k==='visits'&&(busy||loading))stop();save();render();if(review&&k==='visits'&&$('autoReview').checked)analyzeSelection();};$('export').onclick=()=>{const b=new Blob([sgf(review?fullLine():history,result,review?reviewKomi:7.5)],{type:'application/x-go-sgf;charset=utf-8'}),u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download='go19-'+new Date().toISOString().slice(0,10)+'.sgf';a.click();setTimeout(()=>URL.revokeObjectURL(u),2000);};
-$('mode').onclick=switchReview;
+$('mode').onclick=()=>switchReview();
 $('reviewFirst').onclick=()=>goReview(0);$('reviewPrev').onclick=()=>goReview(history.length-2);$('reviewNext').onclick=()=>goReview(history.length);$('reviewLast').onclick=()=>goReview(fullLine().length-1);
 $('reviewSlider').onchange=e=>goReview(Number(e.target.value));
 $('reviewAnalyze').onclick=analyzeSelection;
