@@ -3,6 +3,15 @@ const root=path.dirname(fileURLToPath(import.meta.url)),vendor=path.join(root,'.
 function run(cmd,args,cwd=root){const r=spawnSync(cmd,args,{cwd,stdio:'inherit',shell:process.platform==='win32'&&cmd==='npm'});if(r.error||r.status!==0)throw new Error(cmd+' failed: '+(r.error||r.status));}
 try{await fs.access(path.join(vendor,'.git'));}catch{run('git',['clone','--depth','1','https://github.com/Sir-Teo/web-katrain.git',vendor]);}
 if(process.env.KATRAIN_REF){run('git',['fetch','--depth','1','origin',process.env.KATRAIN_REF],vendor);run('git',['checkout','--detach','FETCH_HEAD'],vendor);}
+
+const workerPath=path.join(vendor,'src/engine/katago/worker.ts');
+let workerSource=await fs.readFile(workerPath,'utf8');
+function patchWorker(from,to){if(workerSource.includes(to))return;if(!workerSource.includes(from))throw Error('Upstream HumanSL patch mismatch: '+from);workerSource=workerSource.replace(from,to);}
+patchWorker('mainNeed: CheckNeed,\n): Promise<KataGoModelV8Tf> {\n  const need = checkNeed(mainNeed.boardSize, HUMAN_CHECK_MAX_BATCH);','mainNeed: CheckNeed,\n  humanBatch = HUMAN_CHECK_MAX_BATCH,\n): Promise<KataGoModelV8Tf> {\n  const need = checkNeed(mainNeed.boardSize, humanBatch);');
+patchWorker("if (msg.type === 'katago:human_likelihood') {\n    const need = checkNeed(msg.positions[0]?.board.length ?? null);","if (msg.type === 'katago:human_likelihood') {\n    const need = checkNeed(msg.positions[0]?.board.length ?? null, Math.max(1, msg.profiles.length));");
+patchWorker('const net = await ensureHumanModel(msg.humanModelUrl, { modelUrl: msg.modelUrl, backend: msg.backend }, need);','const net = await ensureHumanModel(msg.humanModelUrl, { modelUrl: msg.modelUrl, backend: msg.backend }, need, Math.max(1, msg.profiles.length));');
+await fs.writeFile(workerPath,workerSource);
+
 await fs.cp(path.join(root,'mini'),path.join(vendor,'mini'),{recursive:true,force:true});
 await fs.writeFile(path.join(vendor,'mini.vite.config.mjs'),"import {defineConfig} from 'vite';import path from 'node:path';import {fileURLToPath} from 'node:url';const here=path.dirname(fileURLToPath(import.meta.url));export default defineConfig({root:path.join(here,'mini'),base:"+JSON.stringify(base)+",publicDir:false,define:{__APP_VERSION__:JSON.stringify('go19-1'),__APP_COMMIT__:JSON.stringify('local'),__APP_COMMIT_DATE__:JSON.stringify('')},worker:{format:'es'},build:{outDir:"+JSON.stringify(dist)+",emptyOutDir:true,target:'es2022'}});");
 run('npm',['ci'],vendor);

@@ -1,7 +1,7 @@
 import {N,A,PASS,fresh,play,group,area,coords,toEngine,color,sgf} from './rules.mjs';
 import {gradeMove,parseSgf,candidateIndex,packAnalysis,validateArchive} from './review.mjs';
 import {performance,calibrationSample,addReference,estimate,rankLabels} from './strength.mjs';
-import {pickIndices,fitHuman,profiles as humanProfiles} from './human-strength.mjs';
+import {pickIndices,fitHuman,profiles as humanProfiles,humanCheckpointKey,restoreHumanCheckpoint} from './human-strength.mjs';
 const $=id=>document.getElementById(id), canvas=$('board'), ctx=canvas.getContext('2d');
 const KEY='go19-v1';let history=[fresh()],human=1,dead=new Set(),result='',selected=null,worker=null,ready=false,busy=false,loading=false,seq=0,active=0,lastEval=null,message='',backendUsed='',timer=0,hint=null,searchMode='move';
 const settings=()=>({visits:$('visits').value,backend:$('backend').value,doubleTap:$('doubleTap').checked,showEval:$('showEval').checked});
@@ -15,7 +15,7 @@ const complete=(line,n)=>{const a=cached(line,n);return !!a&&Array.isArray(a.can
 const moveGrade=(line,n)=>n>0?gradeMove(cached(line,n-1),cached(line,n),line[n].move.c):null;
 function replay(moves){const line=[fresh()];for(const i of moves){const next=play(line.at(-1),i);if(!next)throw Error('第 '+line.length+' 手不合法');line.push(next);}return line;}
 function setReviewLine(line,cursor=line.length-1,komi=7.5){history=line.slice(0,cursor+1);future=line.slice(cursor+1);reviewKomi=komi;selected=null;hint=null;reviewHint=false;lastEval=null;message='';}
-function switchReview(){
+function switchReview(resume=false){
   importToken++;importStatus='';
   if(busy||loading)stop();
   if(!review){
@@ -26,7 +26,8 @@ function switchReview(){
   }else{
     save();review=false;({history,human,dead,result,lastEval}=gameSnapshot);gameSnapshot=null;future=[];reviewHint=false;selected=null;hint=null;message='';
   }
-  render();if(review){if($('autoReview').checked)analyzeSelection();}else if(!ready)init();else maybeAI();
+  try{sessionStorage.setItem('go19-review-active',review?'1':'0');}catch{}
+  render();if(review){if(!resume&&$('autoReview').checked)analyzeSelection();}else if(!ready)init();else maybeAI();
 }
 function goReview(n){
   if(!review||busy)return;
@@ -50,20 +51,29 @@ let strengthRefs=[];try{const o=JSON.parse(localStorage.getItem(STRENGTH_KEY)||'
 const strengthSettings=()=>({visits:Number($('visits').value),backend:$('backend').value});
 function strengthData(){const line=fullLine();return {moves:line.slice(1).map(h=>h.move.i),positions:line.map((_,n)=>cached(line,n))};}
 
+
+const HUMAN_SAVE='go19-human-checkpoint-v2',HUMAN_RESULT='go19-human-result-v2';
 let humanUrl=null,humanResults=null,humanStatus='',humanJob=null;
+const mobileHuman=/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+$('humanLowMemory').checked=mobileHuman;
+function readHuman(k){try{return JSON.parse(localStorage.getItem(k)||'null');}catch{return null;}}
+function storeHuman(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true;}catch{return false;}}
+humanResults=readHuman(HUMAN_RESULT);
 function cancelHuman(){
  if(humanUrl){URL.revokeObjectURL(humanUrl);humanUrl=null;}
- if(humanJob){humanJob=null;humanStatus='HumanSL 已停止，普通棋谱分析不受影响。';}
+ if(humanJob){humanJob=null;humanStatus='HumanSL 已停止。已保存的进度可继续。';}
 }
 function humanGameKey(){return JSON.stringify([reviewKomi,fullLine().slice(1).map(h=>h.move.i)]);}
+function humanItems(moves){return [...pickIndices(moves,1).map(n=>({side:1,n})),...pickIndices(moves,2).map(n=>({side:2,n}))].sort((a,b)=>a.n-b.n);}
 function renderHuman(){
- const era=$('humanEra').value,key=humanGameKey();
+ const era=$('humanEra').value,key=humanGameKey(),saved=readHuman(HUMAN_SAVE);
  $('humanRun').disabled=busy||loading||!$('humanFile').files?.length||fullLine().length<2;
- $('humanEra').disabled=busy;$('humanFile').disabled=busy;
- $('humanStatus').textContent=humanStatus;
+ for(const id of ['humanEra','humanFile','humanLowMemory','humanReset'])$(id).disabled=busy;
+ const resume=saved?.game===key&&saved.era===era&&Number.isInteger(saved.at)&&saved.at>0&&saved.at<saved.total;
+ $('humanStatus').textContent=humanStatus||(resume?'已保存 '+saved.at+' / '+saved.total+' 手。重新选择原模型后点击开始，即可续算。':'');
  const r=humanResults?.key===key&&humanResults.era===era?humanResults:null;
  for(const side of [1,2]){
-  const f=r?.fits[side],el=$('humanFit'+side);
+  const f=r?.fits?.[side],el=$('humanFit'+side);
   if(!f){el.textContent=(side===1?'黑棋':'白棋')+'：'+(r?'样本不足（至少20个非停着）':'尚未分析');continue;}
   const label=f.rank+(f.edge==='strong'?' 或更强（达到模型上界）':f.edge==='weak'?' 或更弱（达到模型下界）':'');
   el.textContent=(side===1?'黑棋':'白棋')+' · 最吻合 '+label+' · '+f.moves+' 手\n接近峰值的已测档位（Δ log L ≤ 2）：'+f.near.join(' / ')+'\n各档相对 log L：'+f.curve.map(x=>x.rank+' '+x.relative.toFixed(1)).join('；');
@@ -73,27 +83,36 @@ function runHuman(){
  if(!review||busy||loading)return;
  const file=$('humanFile').files?.[0];if(!file)return;
  const line=fullLine(),moves=line.slice(1).map(h=>h.move.i),era=$('humanEra').value;
- const items=[...pickIndices(moves,1).map(n=>({side:1,n})),...pickIndices(moves,2).map(n=>({side:2,n}))];
+ const items=humanItems(moves),low=$('humanLowMemory').checked,allProfiles=humanProfiles(era),game=humanGameKey();
  if(items.filter(x=>x.side===1).length<20&&items.filter(x=>x.side===2).length<20){humanStatus='每方至少需要20个非停着。';renderHuman();return;}
  if(file.size>160*1024*1024){humanStatus='模型文件超过160 MB，请选官方 HumanSL 权重。';renderHuman();return;}
- stop();humanResults=null;searchMode='human';busy=true;humanUrl=URL.createObjectURL(file);
- const job={key:humanGameKey(),era,items,at:0,rows:{1:[],2:[]}};humanJob=job;
- humanStatus='正在加载 HumanSL 模型（首次较慢）…';render();
+ const checkpointKey=humanCheckpointKey(game,era,file,items),saved=readHuman(HUMAN_SAVE),resume=restoreHumanCheckpoint(saved,checkpointKey,items);
+ if(saved?.at>0&&saved.at<saved.total&&!resume&&!confirm('新分析与已保存进度不匹配，将覆盖上一份未完成的 HumanSL 进度。继续？'))return;
+ stop();save();humanResults=null;searchMode='human';busy=true;humanUrl=URL.createObjectURL(file);
+ const job={key:game,era,items,at:resume?.at||0,rows:resume?.rows||{1:[],2:[]},offset:0,partial:[]};humanJob=job;
+ const persist=()=>storeHuman(HUMAN_SAVE,{key:checkpointKey,game,era,at:job.at,total:items.length,rows:job.rows});
+ persist();
+ humanStatus=(job.at?'从第 '+job.at+' 手续算；':'')+'正在加载 HumanSL 模型…'+(low?' 低内存模式':'');render();
  try{
   const w=new Worker(new URL('../src/engine/katago/worker.ts',import.meta.url),{type:'module'});worker=w;
-  function fail(e){if(worker!==w||humanJob!==job)return;stop();humanStatus='HumanSL 未完成：'+String(e).slice(0,240)+'。可尝试 WASM 或电脑浏览器；普通分析仍可用。';render();}
+  function fail(e){if(worker!==w||humanJob!==job)return;stop();humanStatus='HumanSL 未完成：'+String(e).slice(0,180)+'。已保存进度可续算；若加载模型即刷新，请用电脑。';render();}
   function next(){
    if(worker!==w||humanJob!==job)return;
    if(job.at===items.length){
-    try{const fits={1:fitHuman(job.rows[1]),2:fitHuman(job.rows[2])};humanResults={version:1,key:job.key,era,fits};stop();humanStatus='HumanSL 分析完成。模型拟合不等于正式段位。';render();}catch(e){fail(e.message);}return;
+    try{const fits={1:fitHuman(job.rows[1]),2:fitHuman(job.rows[2])};humanResults={version:1,key:job.key,era,fits};const stored=storeHuman(HUMAN_RESULT,humanResults);stop();humanStatus='HumanSL 分析完成。'+(stored?'结果已保存。':'浏览器未能保存结果，请导出 JSON。');render();}catch(e){fail(e.message);}return;
    }
-   const chunk=items.slice(job.at,job.at+4),id=++seq;active=id;
+   const chunk=items.slice(job.at,job.at+(low?1:4)),id=++seq;active=id;
+   const profileBatch=allProfiles.slice(job.offset,job.offset+(low?2:allProfiles.length));
    const positions=chunk.map(({n})=>{const h=line[n-1],i=moves[n-1];return {board:toEngine(h.board),previousBoard:n>=2?toEngine(line[n-2].board):undefined,previousPreviousBoard:n>=3?toEngine(line[n-3].board):undefined,currentPlayer:color(h.turn),moveHistory:line.slice(1,n).map(({move:{i,c}})=>({x:i===PASS?-1:i%N,y:i===PASS?-1:Math.floor(i/N),player:color(c)})),komi:reviewKomi,move:{x:i%N,y:Math.floor(i/N)}};});
-   clearTimeout(timer);timer=setTimeout(()=>fail('推理超时'),job.at?120000:300000);
-   w.onmessage=e=>{if(worker!==w||humanJob!==job)return;const m=e.data;if(m.type!=='katago:human_likelihood_result'||m.id!==id)return;clearTimeout(timer);if(!m.ok||!Array.isArray(m.logLikelihoods)||m.logLikelihoods.length!==chunk.length){fail(m.error||'模型没有返回有效结果');return;}
-    if(m.logLikelihoods.some(r=>!Array.isArray(r)||r.length!==humanProfiles(era).length||r.some(v=>!Number.isFinite(v)||v>1e-6))){fail('模型返回无效概率');return;}
-    chunk.forEach((x,i)=>job.rows[x.side].push(m.logLikelihoods[i]));job.at+=chunk.length;humanStatus='已计算 '+job.at+' / '+items.length+' 个着法（每手10种段位）';renderHuman();next();};
-   w.postMessage({type:'katago:human_likelihood',id,modelUrl,backend:$('backend').value,humanModelUrl:humanUrl,profiles:humanProfiles(era),positions,rules:'chinese',conservativePass:false});
+   clearTimeout(timer);timer=setTimeout(()=>fail('推理超时'),job.at||job.offset?180000:300000);
+   w.onmessage=e=>{if(worker!==w||humanJob!==job)return;const m=e.data;if(m.type!=='katago:human_likelihood_result'||m.id!==id)return;clearTimeout(timer);
+    if(!m.ok||!Array.isArray(m.logLikelihoods)||m.logLikelihoods.length!==chunk.length||m.logLikelihoods.some(r=>!Array.isArray(r)||r.length!==profileBatch.length||r.some(v=>!Number.isFinite(v)||v>1e-6))){fail(m.error||'模型返回无效概率');return;}
+    chunk.forEach((x,i)=>{job.partial[i]??=[];job.partial[i].push(...m.logLikelihoods[i]);});job.offset+=profileBatch.length;
+    if(job.offset===allProfiles.length){chunk.forEach((x,i)=>job.rows[x.side].push(job.partial[i]));job.at+=chunk.length;job.offset=0;job.partial=[];const ok=persist();humanStatus='已计算 '+job.at+' / '+items.length+' 手'+(ok?' · 已保存':' · 保存失败');}
+    else humanStatus='已完成 '+job.at+' / '+items.length+' 手 · 当前手 '+job.offset+'/'+allProfiles.length+' 档';
+    $('humanStatus').textContent=humanStatus;$('status').textContent=humanStatus;setTimeout(next,0);
+   };
+   w.postMessage({type:'katago:human_likelihood',id,modelUrl,backend:low?'wasm':$('backend').value,humanModelUrl:humanUrl,profiles:profileBatch,positions,rules:'chinese',conservativePass:false});
   }
   w.onerror=e=>fail(e.message||'Worker 失败');w.onmessageerror=()=>fail('Worker 消息失败');next();
  }catch(e){stop();humanStatus='HumanSL 未完成：'+e.message;render();}
@@ -101,6 +120,8 @@ function runHuman(){
 $('humanRun').onclick=runHuman;
 $('humanEra').onchange=()=>{if(review){humanStatus='';renderHuman();}};
 $('humanFile').onchange=()=>{if(review){humanStatus='';renderHuman();}};
+$('humanLowMemory').onchange=()=>{if(review){humanStatus='';renderHuman();}};
+$('humanReset').onclick=()=>{if(busy||!confirm('删除已保存的 HumanSL 分析进度与结果？'))return;try{localStorage.removeItem(HUMAN_SAVE);localStorage.removeItem(HUMAN_RESULT);}catch{}humanResults=null;humanStatus='已清除保存的进度。';renderHuman();};
 
 function renderStrength(){
  const {moves,positions}=strengthData(),system=$('strengthSystem').value.trim(),settings=strengthSettings();
@@ -193,5 +214,5 @@ async function importFile(e){const input=e.target,f=input.files?.[0];input.value
 $('analysisImport').onchange=importFile;
 $('reviewImport').onchange=importFile;
 $('pasteImport').onclick=()=>{try{loadText($('importText').value,'粘贴的棋谱');}catch(e){importStatus='导入失败：'+e.message;render();}};
-restore();render();if(typeof ResizeObserver!=='undefined')new ResizeObserver(draw).observe(canvas);else window.addEventListener('resize',draw);init();
+restore();let resumeReview=false;try{resumeReview=sessionStorage.getItem('go19-review-active')==='1';}catch{}if(resumeReview){switchReview(true);const saved=readHuman(HUMAN_SAVE);if(saved?.game===humanGameKey()){if(['rank','preaz'].includes(saved.era))$('humanEra').value=saved.era;$('humanPanel').open=true;renderHuman();}}else render();if(typeof ResizeObserver!=='undefined')new ResizeObserver(draw).observe(canvas);else window.addEventListener('resize',draw);if(!review)init();
 if('serviceWorker'in navigator){navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{reg.update().catch(()=>{});return navigator.serviceWorker.ready;}).then(()=>{$('offline').textContent='离线文件已缓存';navigator.storage?.persist?.().catch(()=>{});}).catch(()=>{$('offline').textContent='离线缓存失败，需联网';});}else $('offline').textContent='此浏览器不支持离线安装';

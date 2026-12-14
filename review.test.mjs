@@ -43,3 +43,13 @@ test('HumanSL fit reports profile grid peak, edge and near fits without false pr
  assert.equal(fitHuman(Array(20).fill([-1,-2,-3,-4,-5,-6,-7,-8,-9,-10])).edge,'strong');
  assert.throws(()=>fitHuman(Array(20).fill([NaN])));
 });
+
+import {humanCheckpointKey,restoreHumanCheckpoint} from './mini/human-strength.mjs';
+test('HumanSL checkpoint resumes exact sampled game and rejects corrupt rows',()=>{
+ const items=[{side:1,n:1},{side:2,n:2}],key=humanCheckpointKey('g','rank',{name:'model.gz',size:99},items);
+ const saved={key,at:1,rows:{1:[Array(10).fill(-1)],2:[]}};
+ assert.equal(restoreHumanCheckpoint(saved,key,items).at,1);
+ assert.equal(restoreHumanCheckpoint(saved,key+'x',items),null);
+ assert.equal(restoreHumanCheckpoint({...saved,at:2},key,items),null);
+ assert.equal(restoreHumanCheckpoint({...saved,rows:{1:[[-1]],2:[]}},key,items),null);
+});

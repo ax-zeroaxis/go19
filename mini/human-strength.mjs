@@ -15,3 +15,13 @@ export function fitHuman(rows){
  return {moves:rows.length,rank:rankLabel(GRID[best]),edge:best===0?'strong':best===GRID.length-1?'weak':null,
   near:near.map(rankLabel),curve:GRID.map((x,i)=>({rank:rankLabel(x),relative:sums[i]-peak}))};
 }
+
+export function humanCheckpointKey(game,era,file,items){
+ return JSON.stringify([2,game,era,file.name,file.size,items.map(x=>x.n)]);
+}
+export function restoreHumanCheckpoint(saved,key,items){
+ if(!saved||saved.key!==key||!Number.isInteger(saved.at)||saved.at<0||saved.at>items.length)return null;
+ const rows=saved.rows;
+ if(!rows||![1,2].every(side=>Array.isArray(rows[side])&&rows[side].length===items.slice(0,saved.at).filter(x=>x.side===side).length&&rows[side].every(r=>Array.isArray(r)&&r.length===GRID.length&&r.every(v=>Number.isFinite(v)&&v<=1e-6))))return null;
+ return {at:saved.at,rows:{1:rows[1].map(r=>r.slice()),2:rows[2].map(r=>r.slice())}};
+}
