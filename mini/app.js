@@ -2,6 +2,112 @@ import {N,A,PASS,fresh,play,group,area,coords,toEngine,color,sgf} from './rules.
 import {gradeMove,parseSgf,candidateIndex,packAnalysis,validateArchive} from './review.mjs';
 import {performance,calibrationSample,addReference,estimate,rankLabels} from './strength.mjs';
 import {pickIndices,fitHuman,profiles as humanProfiles,humanCheckpointKey,restoreHumanCheckpoint} from './human-strength.mjs';
+const PHOTO_N=19;
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const med=xs=>{if(!xs.length)return 0;const a=xs.slice().sort((x,y)=>x-y);const k=a.length>>1;return a.length%2?a[k]:(a[k-1]+a[k])/2;};
+const luma=(r,g,b)=>.2126*r+.7152*g+.0722*b;
+const chroma=c=>Math.max(...c)-Math.min(...c);
+
+// A projective transform from the 19x19 lattice to the four image corners.
+function photoProjection(corners){
+ if(!Array.isArray(corners)||corners.length!==4||corners.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)))throw Error('请标出四个角上的交叉点');
+ const [p,q,r,s]=corners;
+ for(let i=0;i<4;i++){const a=corners[i],b=corners[(i+1)%4],c=corners[(i+2)%4];if(Math.hypot(b.x-a.x,b.y-a.y)<25||(b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x)<=0)throw Error('四角顺序或位置不正确，请从左上角顺时针重标');}
+ const dx=q.x-r.x,dy=q.y-r.y,ex=s.x-r.x,ey=s.y-r.y,ux=p.x-q.x+r.x-s.x,uy=p.y-q.y+r.y-s.y;
+ const det=dx*ey-ex*dy;if(Math.abs(det)<1e-8)throw Error('四角无法确定棋盘');
+ const g=(ux*ey-ex*uy)/det,h=(dx*uy-ux*dy)/det;
+ const a=q.x-p.x+g*q.x,b=s.x-p.x+h*s.x,d=q.y-p.y+g*q.y,e=s.y-p.y+h*s.y;
+ return (x,y)=>{const u=x/18,v=y/18,k=1+g*u+h*v;return {x:(a*u+b*v+p.x)/k,y:(d*u+e*v+p.y)/k};};
+}
+function photoRgb(img,x,y){
+ if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>=img.width-1||y>=img.height-1)return null;
+ const ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy,n=(iy*img.width+ix)*4,m=img.width*4,d=img.data,w0=(1-fx)*(1-fy),w1=fx*(1-fy),w2=(1-fx)*fy,w3=fx*fy;
+ return [0,1,2].map(k=>w0*d[n+k]+w1*d[n+k+4]+w2*d[n+k+m]+w3*d[n+k+m+4]);
+}
+function photoProfile(img,axis){
+ const n=axis===0?img.width:img.height,m=axis===0?img.height:img.width,d=img.data,lim=Math.min(n,m),delta=Math.max(2,Math.round(lim*.0025)),step=Math.max(1,Math.floor(m/240)),res=new Float64Array(n);
+ const stride=axis===0?4:img.width*4,cross=axis===0?img.width*4:4;
+ for(let i=delta;i<n-delta;i++){
+  let v=0,k=0;
+  for(let j=Math.floor(m*.035);j<m*.965;j+=step){const z=i*stride+j*cross,L=z-delta*stride,R=z+delta*stride;const mid=luma(d[z],d[z+1],d[z+2]),left=luma(d[L],d[L+1],d[L+2]),right=luma(d[R],d[R+1],d[R+2]);v+=Math.min(90,Math.max(0,(left+right)/2-mid));k++;}
+  res[i]=v/Math.max(1,k);
+ }
+ return res;
+}
+function photoAxisFits(profile,shortSide){
+ const n=profile.length,base=med(Array.from(profile)),peakVals=Array.from(profile).sort((a,b)=>a-b),spread=Math.max(.6,peakVals[Math.floor(n*.90)]-base);
+ const peaks=[];for(let i=2;i<n-2;i++){if(profile[i]>=profile[i-1]&&profile[i]>profile[i+1]&&profile[i]>base+spread*.65)peaks.push(i);}
+ peaks.sort((a,b)=>profile[b]-profile[a]);const chosen=[];for(const p of peaks)if(chosen.every(q=>Math.abs(p-q)>2)){chosen.push(p);if(chosen.length>=85)break;}
+ chosen.sort((a,b)=>a-b);
+ const minStep=Math.max(5,shortSide*.28/18),maxStep=shortSide*1.06/18,results=[];
+ for(let i=0;i<chosen.length;i++)for(let j=i+1;j<chosen.length;j++){
+  const first=chosen[i],last=chosen[j],step=(last-first)/18;
+  if(step<minStep||step>maxStep)continue;
+  let total=0,support=0,raw=0;
+  const radius=Math.max(1,Math.min(3,Math.round(step*.04)));
+  for(let k=0;k<19;k++){
+   const x=Math.round(first+step*k);let v=0;
+   for(let z=Math.max(0,x-radius);z<=Math.min(n-1,x+radius);z++)v=Math.max(v,profile[z]);
+   const rel=(v-base)/spread;
+   total+=clamp(rel,0,5);raw+=Math.max(0,v-base);if(rel>=.8)support++;
+  }
+  if(support>=15&&raw/19>=1.1)results.push({first,last,step,score:total/19+support*.12});
+ }
+ results.sort((a,b)=>b.score-a.score);
+ const unique=[];for(const x of results){if(unique.every(y=>Math.abs(x.first-y.first)>3||Math.abs(x.last-y.last)>3)){unique.push(x);if(unique.length===25)break;}}
+ return unique;
+}
+function autoPhotoCorners(img){
+ const short=Math.min(img.width,img.height);
+ const xs=photoAxisFits(photoProfile(img,0),short),ys=photoAxisFits(photoProfile(img,1),short);
+ let result=null,best=-Infinity;
+ for(const x of xs)for(const y of ys){
+  const stretch=Math.abs(Math.log(x.step/y.step));if(stretch>.12)continue;
+  const score=x.score+y.score-stretch*9+(x.step+y.step)/short;
+  if(score>best){best=score;result=[{x:x.first,y:y.first},{x:x.last,y:y.first},{x:x.last,y:y.last},{x:x.first,y:y.last}];}
+ }
+ return result;
+}
+function photoStoneRecognition(img,corners){
+ const project=photoProjection(corners),board=[],uncertain=[];
+ const sample=(x,y)=>{const p=project(x,y);return photoRgb(img,p.x,p.y);};
+ const stats=rgb=>{const c=[0,1,2].map(k=>med(rgb.map(p=>p[k])));return {c,y:luma(...c),ch:chroma(c)};};
+ // For each intersection, compare the stone-sized interior with the background
+ // in surrounding cell corners. Grid lines are avoided in both regions.
+ for(let y=0;y<PHOTO_N;y++)for(let x=0;x<PHOTO_N;x++){
+  const core=[],bg=[],rim=[];
+  for(const dy of [-.25,-.16,-.075,.075,.16,.25])for(const dx of [-.25,-.16,-.075,.075,.16,.25])if(dx*dx+dy*dy<=.1025){const c=sample(x+dx,y+dy);if(c)core.push(c);}
+  for(const dy of [-.53,-.43,.43,.53])for(const dx of [-.53,-.43,.43,.53]){
+   if(Math.hypot(dx,dy)<.59||x+dx<0||x+dx>18||y+dy<0||y+dy>18)continue;const c=sample(x+dx,y+dy);if(c)bg.push(c);
+  }
+  // Corners clipped close to the board can supply fewer samples.
+  if(core.length<8||bg.length<2){board.push(0);uncertain.push(y*19+x);continue;}
+  const C=stats(core),B=stats(bg),cy=core.map(c=>luma(...c)),diff=C.y-B.y,blackThreshold=Math.max(18,B.y*.145),whiteThreshold=Math.max(12,B.y*.072);
+  const darkFrac=cy.filter(v=>v<B.y-blackThreshold*.6).length/cy.length;
+  const lightFrac=cy.filter(v=>v>B.y+whiteThreshold*.6).length/cy.length;
+  const neutralFrac=core.filter(c=>chroma(c)<B.ch-10&&luma(...c)>B.y-8).length/core.length;
+  const blackScore=-diff/blackThreshold*(darkFrac>=.62?1:darkFrac/.62);
+  const whiteBrightness=diff/whiteThreshold*(lightFrac>=.58?1:lightFrac/.58);
+  const whiteNeutral=B.ch>=22&&C.y>=B.y-8&&C.y>=105?((B.ch-C.ch)/Math.max(15,B.ch*.34))*(neutralFrac>=.58?1:neutralFrac/.58):0;
+  // A near-white board may offer little brightness contrast; detect a circular
+  // dark rim in non-axis directions as evidence for a light stone.
+  let rimSupport=0,rimCount=0;
+  for(let a=0;a<16;a++){const theta=(a+.5)*Math.PI/8,dx=Math.cos(theta),dy=Math.sin(theta);let min=Infinity;
+   for(const radius of [.39,.43,.47,.50]){const u=x+dx*radius,v=y+dy*radius;if(u<0||u>18||v<0||v>18)continue;const c=sample(u,v);if(c)min=Math.min(min,luma(...c));}
+   if(Number.isFinite(min)){rim.push(min);rimCount++;if(min<B.y-15&&min<C.y-15)rimSupport++;}
+  }
+  const rimFraction=rimCount?rimSupport/rimCount:0;
+  const whiteRim=C.y>135&&diff>-9&&rimCount>=4&&rimFraction>=.60?rimFraction/.60:0;
+  const whiteScore=Math.max(whiteBrightness,whiteNeutral,whiteRim);
+  let color=0;if(blackScore>=1&&darkFrac>=.6)color=1;else if(whiteScore>=1)color=2;
+  board.push(color);
+  const winner=color===1?blackScore:color===2?whiteScore:Math.max(blackScore,whiteScore);
+  if((color&&winner<1.25)||(!color&&winner>=.68)||core.length<12)uncertain.push(y*19+x);
+ }
+ return {board,uncertain};
+}
+
+
 const $=id=>document.getElementById(id), canvas=$('board'), ctx=canvas.getContext('2d');
 // The setup board is independent of the alternating-move review.
 const KEY='go19-v1';let history=[fresh()],human=1,dead=new Set(),result='',selected=null,worker=null,ready=false,busy=false,loading=false,seq=0,active=0,lastEval=null,message='',backendUsed='',timer=0,hint=null,searchMode='move';
@@ -16,6 +122,125 @@ let oneColor=false;try{oneColor=localStorage.getItem(ONE_COLOR_KEY)==='1';}catch
 function updateOneColorButton(){const b=$('oneColorToggle');b.textContent='一色棋：'+(oneColor?'开':'关');b.setAttribute('aria-pressed',String(oneColor));b.style.background=oneColor?'var(--green)':'';b.style.color=oneColor?'white':'';}
 $('oneColorToggle').onclick=()=>{oneColor=!oneColor;try{localStorage.setItem(ONE_COLOR_KEY,oneColor?'1':'0');}catch{}updateOneColorButton();draw();};
 updateOneColorButton();
+// Local image import: only the resulting static board is persisted.
+$('oneColorToggle').insertAdjacentHTML('afterend','<button id="photoToggle" type="button" aria-expanded="false">照片导入</button>');
+canvas.parentElement.insertAdjacentHTML('beforebegin',`<section id="photoPanel" hidden class="reviewPanel" style="margin:0 0 10px">
+ <div class="reviewHeading"><b>照片导入</b><button id="photoClose" type="button" style="flex:0 0 auto;min-height:34px">关闭</button></div>
+ <label class="importLabel" style="margin-top:0">选择棋盘照片或截图<input id="photoFile" type="file" accept="image/*"></label>
+ <p id="photoStatus" class="note" role="status">请选择一张能看清 19 路棋盘的图片。</p>
+ <div id="photoPreview" hidden style="margin:8px 0"><canvas id="photoCanvas" aria-label="照片棋盘定位，依次点左上、右上、右下、左下交叉点" style="width:auto;height:auto;max-width:100%;max-height:66vh;aspect-ratio:auto;margin:auto;touch-action:none;background:#ddd;border-radius:4px"></canvas>
+ <div class="actions" style="margin-top:8px"><button id="photoAuto" type="button">自动定位</button><button id="photoManual" type="button">重标四角</button><button id="photoRecognize" type="button">重新识别</button></div>
+ <p id="photoCount" class="note" aria-live="polite"></p>
+ <div class="actions" style="align-items:center"><label style="font-size:13px;flex:1">行棋方 <select id="photoTurn" style="padding:6px;border:1px solid var(--line);border-radius:6px"><option value="1">黑先</option><option value="2">白先</option></select></label><button id="photoApply" type="button" class="primary" disabled>导入自由摆子</button></div>
+ </div>
+ <p class="note">只识别当前局面，不恢复手顺。处理在本机进行，不上传照片；棋子识别可能受光照、遮挡、棋盘样式影响。</p>
+ </section>`);
+const photoCanvas=$('photoCanvas'),photoCtx=photoCanvas.getContext('2d');
+let photoSource=null,photoData=null,photoCorners=[],photoResult=null,photoToken=0,photoDrag=-1;
+function photoOpen(){
+ $('photoPanel').hidden=false;$('photoToggle').setAttribute('aria-expanded','true');$('photoFile').click();
+}
+function photoClose(){
+ photoToken++;photoSource=null;photoData=null;photoCorners=[];photoResult=null;photoDrag=-1;photoPress=null;
+ photoCanvas.width=1;photoCanvas.height=1;$('photoFile').value='';$('photoPanel').hidden=true;$('photoPreview').hidden=true;$('photoToggle').setAttribute('aria-expanded','false');
+ $('photoStatus').textContent='请选择一张能看清 19 路棋盘的图片。';$('photoCount').textContent='';$('photoApply').disabled=true;
+}
+$('photoToggle').onclick=()=> $('photoPanel').hidden?photoOpen():photoClose();
+$('photoClose').onclick=photoClose;
+function photoManualStatus(){
+ const labels=['左上角','右上角','右下角','左下角'];
+ return '请点击棋盘'+labels[photoCorners.length]+'的最外侧交叉点（'+(photoCorners.length+1)+'/4）。';
+}
+function drawPhotoPreview(){
+ if(!photoSource)return;
+ const w=photoCanvas.width,h=photoCanvas.height,k=Math.max(1,Math.min(w,h)/650);
+ photoCtx.clearRect(0,0,w,h);photoCtx.drawImage(photoSource,0,0);
+ let project=null;if(photoCorners.length===4){try{project=photoProjection(photoCorners);}catch{}}
+ if(project){
+  photoCtx.strokeStyle='rgba(20,170,139,.62)';photoCtx.lineWidth=1.0*k;photoCtx.beginPath();
+  for(let i=0;i<19;i++){let a=project(0,i),b=project(18,i);photoCtx.moveTo(a.x,a.y);photoCtx.lineTo(b.x,b.y);a=project(i,0);b=project(i,18);photoCtx.moveTo(a.x,a.y);photoCtx.lineTo(b.x,b.y);}
+  photoCtx.stroke();
+  if(photoResult){
+   const uncertain=new Set(photoResult.uncertain);
+   for(let i=0;i<361;i++){
+    const c=photoResult.board[i];if(!c&&!uncertain.has(i))continue;
+    const x=i%19,y=Math.floor(i/19),p=project(x,y),q=project(x+.32,y),r=project(x,y+.32);
+    const rad=Math.max(2,Math.min(Math.hypot(q.x-p.x,q.y-p.y),Math.hypot(r.x-p.x,r.y-p.y)));
+    if(c){photoCtx.beginPath();photoCtx.arc(p.x,p.y,rad*.53,0,2*Math.PI);photoCtx.fillStyle=c===1?'rgba(15,15,15,.78)':'rgba(255,255,255,.9)';photoCtx.fill();photoCtx.strokeStyle=c===1?'#f9f9f9':'#292929';photoCtx.lineWidth=k;photoCtx.stroke();}
+    if(uncertain.has(i)){photoCtx.beginPath();photoCtx.arc(p.x,p.y,rad,0,Math.PI*2);photoCtx.strokeStyle='#ffad24';photoCtx.lineWidth=2*k;photoCtx.stroke();}
+   }
+  }
+ }
+ for(let i=0;i<photoCorners.length;i++){
+  const p=photoCorners[i];photoCtx.beginPath();photoCtx.arc(p.x,p.y,8*k,0,2*Math.PI);photoCtx.fillStyle='#007f69';photoCtx.fill();photoCtx.strokeStyle='white';photoCtx.lineWidth=2*k;photoCtx.stroke();photoCtx.fillStyle='white';photoCtx.font='bold '+10*k+'px system-ui';photoCtx.textAlign='center';photoCtx.textBaseline='middle';photoCtx.fillText(String(i+1),p.x,p.y);
+ }
+ $('photoRecognize').disabled=photoCorners.length!==4;
+ $('photoApply').disabled=!photoResult;
+ const result=photoResult;$('photoCount').textContent=result?'黑 '+result.board.filter(c=>c===1).length+' 子 · 白 '+result.board.filter(c=>c===2).length+' 子'+(result.uncertain.length?' · '+result.uncertain.length+' 个黄色标记需核对':'')+'。请与原图核对棋子，导入后仍可修正。':'';
+}
+function recognizePhoto(note=''){
+ if(!photoData||photoCorners.length!==4)return;
+ try{photoResult=photoStoneRecognition(photoData,photoCorners);$('photoStatus').textContent=note||'识别完成。拖动绿色角标可微调定位。';}
+ catch(e){photoResult=null;$('photoStatus').textContent=e.message;}
+ drawPhotoPreview();
+}
+function locatePhoto(){
+ if(!photoData)return;photoResult=null;
+ try{photoCorners=autoPhotoCorners(photoData)||[];}catch{photoCorners=[];}
+ if(photoCorners.length===4)recognizePhoto('已自动定位。请核对绿色网格；不准可重标四角或拖动角标。');
+ else{$('photoStatus').textContent='未能自动定位。'+photoManualStatus();drawPhotoPreview();}
+}
+$('photoAuto').onclick=locatePhoto;
+$('photoManual').onclick=()=>{if(!photoData)return;photoCorners=[];photoResult=null;$('photoStatus').textContent=photoManualStatus();drawPhotoPreview();};
+$('photoRecognize').onclick=()=>recognizePhoto();
+async function loadPhoto(e){
+ const input=e.target,file=input.files?.[0];input.value='';if(!file)return;
+ const token=++photoToken;photoSource=null;photoData=null;photoCorners=[];photoResult=null;photoDrag=-1;photoPress=null;$('photoPreview').hidden=true;$('photoApply').disabled=true;
+ $('photoStatus').textContent='正在读取照片…';let url=null;
+ try{
+  if(file.size>30*1024*1024)throw Error('照片过大（超过 30 MB），请先裁剪或截图');
+  url=URL.createObjectURL(file);
+  const image=new Image();await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(Error('无法读取此格式的照片，请尝试 JPG 或 PNG 截图'));image.src=url;});
+  if(token!==photoToken)return;
+  const iw=image.naturalWidth,ih=image.naturalHeight;if(iw<90||ih<90)throw Error('图片尺寸过小');
+  const scale=Math.min(1,1400/Math.max(iw,ih)),off=document.createElement('canvas');off.width=Math.round(iw*scale);off.height=Math.round(ih*scale);
+  const cx=off.getContext('2d',{willReadFrequently:true});if(!cx)throw Error('浏览器无法处理此图片');
+  cx.fillStyle='#fff';cx.fillRect(0,0,off.width,off.height);cx.drawImage(image,0,0,off.width,off.height);
+  photoSource=off;photoData=cx.getImageData(0,0,off.width,off.height);photoCanvas.width=off.width;photoCanvas.height=off.height;$('photoPreview').hidden=false;
+  if(Math.min(off.width,off.height)<140){$('photoStatus').textContent='图片中的棋盘可能太小，建议裁剪后重试。';drawPhotoPreview();}else locatePhoto();
+ }catch(e){if(token===photoToken)$('photoStatus').textContent=e.message||'照片读取失败';}
+ finally{if(url)URL.revokeObjectURL(url);}
+}
+$('photoFile').onchange=loadPhoto;
+function photoPoint(e){const rect=photoCanvas.getBoundingClientRect();return {x:clamp((e.clientX-rect.left)*photoCanvas.width/Math.max(1,rect.width),0,photoCanvas.width-1),y:clamp((e.clientY-rect.top)*photoCanvas.height/Math.max(1,rect.height),0,photoCanvas.height-1)};}
+let photoPress=null;
+photoCanvas.addEventListener('pointerdown',e=>{
+ if(!photoData||e.button>0)return;const p=photoPoint(e);photoPress={id:e.pointerId,p};photoDrag=-1;
+ if(photoCorners.length===4){
+  const rect=photoCanvas.getBoundingClientRect(),near=22*photoCanvas.width/Math.max(1,rect.width);let best=near;
+  for(let i=0;i<4;i++){const d=Math.hypot(photoCorners[i].x-p.x,photoCorners[i].y-p.y);if(d<best){best=d;photoDrag=i;}}
+ }
+ photoCanvas.setPointerCapture?.(e.pointerId);
+});
+photoCanvas.addEventListener('pointermove',e=>{
+ if(photoPress?.id!==e.pointerId||photoDrag<0)return;photoCorners[photoDrag]=photoPoint(e);photoResult=null;drawPhotoPreview();
+});
+photoCanvas.addEventListener('pointerup',e=>{
+ if(!photoData||photoPress?.id!==e.pointerId)return;
+ if(photoDrag>=0){photoCorners[photoDrag]=photoPoint(e);photoDrag=-1;recognizePhoto();}
+ else if(photoCorners.length<4){photoCorners.push(photoPoint(e));if(photoCorners.length===4)recognizePhoto();else{$('photoStatus').textContent=photoManualStatus();drawPhotoPreview();}}
+ photoPress=null;
+});
+photoCanvas.addEventListener('pointercancel',()=>{photoPress=null;photoDrag=-1;if(photoData&&photoCorners.length===4)recognizePhoto();});
+$('photoApply').onclick=()=>{
+ if(!photoResult)return;
+ const board=photoResult.board.slice(),turn=Number($('photoTurn').value)===2?2:1;
+ if(!review)switchReview(true);if(!setup)enterSetup();if(busy||loading)stop();
+ rememberSetup();setSetupBoard({...fresh(),board,turn});photoClose();
+ message='照片已导入自由摆子，可用黑子、白子和擦除工具修正。';render();
+ canvas.scrollIntoView?.({block:'nearest'});
+};
+
 canvas.parentElement.insertAdjacentHTML('beforebegin',`<div id="setupTools" hidden style="margin-bottom:9px"><div class="actions" role="group" aria-label="摆子工具"><button id="setupBlack" aria-pressed="true">● 黑子</button><button id="setupWhite" aria-pressed="false">○ 白子</button><button id="setupErase" aria-pressed="false">擦除</button></div><div class="actions" style="margin-top:7px;align-items:center"><label style="flex:1;font-size:13px">分析时轮到 <select id="setupTurn" style="padding:6px;border:1px solid var(--line);border-radius:6px;background:white"><option value="1">黑棋</option><option value="2">白棋</option></select></label><button id="setupKomiReset">取当前棋谱局面</button></div></div>`);
 $('reviewPanel').insertAdjacentHTML('beforebegin',`<section id="setupPanel" hidden class="reviewPanel"><div class="reviewHeading"><b>自由局面分析</b><small id="setupKomi"></small></div><div class="reviewResult"><b id="setupEval">尚未分析</b><p id="setupDetail" class="note"></p></div><div class="actions"><button id="setupAnalyze" class="primary">分析当前局面</button><button id="setupStop">停止</button><button id="setupClear">清空棋盘</button></div><p class="note">点击棋盘放置所选颜色，或擦除棋子。不自动提子，不记录手顺；分析时不考虑历史劫争。自由局面与原棋谱分开保存。</p></section>`);
 function rememberSetup(){setupUndo.push({state:s(),komi:reviewKomi});if(setupUndo.length>200)setupUndo.shift();}
