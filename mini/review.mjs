@@ -1,3 +1,4 @@
+import {initialPosition,initialOf} from './rules.mjs';
 export function gradeMove(before,after,c){
   if(!before||!after||![before.lead,after.lead,before.win,after.win].every(Number.isFinite))return null;
   const sign=c===1?1:-1, delta=sign*(after.lead-before.lead), winDelta=100*sign*(after.win-before.win), loss=Math.max(0,-delta);
@@ -11,7 +12,18 @@ export function parseSgf(input){
   function ws(){while(i<src.length&&/\s/.test(src[i]))i++;}
   function value(){if(src[i++]!=='[')throw Error('SGF 属性缺少 [');let v='';while(i<src.length){let ch=src[i++];if(ch===']')return v;if(ch==='\\'){if(i>=src.length)break;ch=src[i++];if(ch==='\r'){if(src[i]==='\n')i++;continue;}if(ch==='\n')continue;}v+=ch;}throw Error('SGF 属性未闭合');}
   function tree(depth=0){if(depth>100)throw Error('SGF 分支层级过深');ws();if(src[i++]!=='(')throw Error('SGF 缺少棋谱起始符');const nodes=[];ws();while(src[i]===';'){i++;ws();const node={};while(/[A-Z]/.test(src[i]||'')){let k='';while(/[A-Z]/.test(src[i]||''))k+=src[i++];ws();const vs=[];while(src[i]==='['){vs.push(value());ws();}if(!vs.length||node[k])throw Error('SGF 属性格式错误：'+k);node[k]=vs;}nodes.push(node);ws();}if(!nodes.length)throw Error('SGF 没有节点');let main=[];let first=true;while(src[i]==='('){const branch=tree(depth+1);if(first){main=branch;first=false;}ws();}if(src[i++]!==')')throw Error('SGF 棋谱未闭合');return nodes.concat(main);}
-  const nodes=tree();ws();if(i!==src.length)throw Error('仅支持单局 SGF');const root=nodes[0];if(root.GM&&root.GM[0]!=='1'||root.SZ&&root.SZ[0]!=='19')throw Error('仅支持 19 路围棋');const komi=root.KM?Number(root.KM[0]):7.5;if(!Number.isFinite(komi)||Math.abs(komi)>100)throw Error('无效贴目');const moves=[];let c=1;for(const node of nodes){if(node.AB||node.AW||node.AE||node.PL||node.HA&&Number(node.HA[0])>0)throw Error('暂不支持让子、预置棋子或指定行棋方');if(node.B&&node.W)throw Error('一个节点不能同时有黑白落子');const k=node.B?'B':node.W?'W':null;if(!k)continue;if(k!==(c===1?'B':'W')||node[k].length!==1)throw Error('棋谱未按黑白交替');const v=node[k][0];if(v===''||v==='tt')moves.push(-1);else if(/^[a-s]{2}$/.test(v))moves.push((v.charCodeAt(1)-97)*19+v.charCodeAt(0)-97);else throw Error('无效棋谱坐标：'+v);c=3-c;}return {moves,komi};
+  const nodes=tree();ws();if(i!==src.length)throw Error('仅支持单局 SGF');const root=nodes[0];if(root.GM&&root.GM[0]!=='1'||root.SZ&&root.SZ[0]!=='19')throw Error('仅支持 19 路围棋');const komi=root.KM?Number(root.KM[0]):7.5;if(!Number.isFinite(komi)||Math.abs(komi)>100)throw Error('无效贴目');const moves=[];let initial=null,c=1;
+  const coord=v=>{if(!/^[a-s]{2}$/.test(v))throw Error('无效棋谱坐标：'+v);return (v.charCodeAt(1)-97)*19+v.charCodeAt(0)-97;};
+  const points=v=>{if(!v.includes(':'))return [coord(v)];const [a,b,...rest]=v.split(':');if(rest.length)throw Error('无效预置棋子范围');const x=coord(a),y=coord(b),out=[];if(x%19>y%19||Math.floor(x/19)>Math.floor(y/19))throw Error('无效预置棋子范围');for(let row=Math.floor(x/19);row<=Math.floor(y/19);row++)for(let col=x%19;col<=y%19;col++)out.push(row*19+col);return out;};
+  const hasSetup=root.AB||root.AW||root.AE||root.PL||root.HA&&Number(root.HA[0])>0;
+  if(hasSetup){
+   if(root.B||root.W)throw Error('初始摆子和落子不能处于同一 SGF 节点');
+   const board=Array(361).fill(0),occupied=new Set();for(const [prop,v] of [['AB',1],['AW',2],['AE',0]])for(const value of root[prop]||[])for(const p of points(value)){if(occupied.has(p))throw Error('预置棋子位置重复');occupied.add(p);board[p]=v;}
+   if(root.PL&&(root.PL.length!==1||!['B','W'].includes(root.PL[0])))throw Error('无效初始行棋方');
+   const first=nodes.slice(1).find(n=>n.B||n.W);c=root.PL?(root.PL[0]==='W'?2:1):Number(root.HA?.[0])>1?2:first?.W?2:1;
+   initial=initialOf([initialPosition({board,turn:c})]);
+  }
+  for(const [index,node] of nodes.entries()){if(index>0&&(node.AB||node.AW||node.AE||node.PL||node.HA&&Number(node.HA[0])>0))throw Error('仅支持初始局面的预置棋子，暂不支持中途编辑节点');if(node.B&&node.W)throw Error('一个节点不能同时有黑白落子');const k=node.B?'B':node.W?'W':null;if(!k)continue;if(k!==(c===1?'B':'W')||node[k].length!==1)throw Error('棋谱未按黑白交替');const v=node[k][0];if(v===''||v==='tt')moves.push(-1);else if(/^[a-s]{2}$/.test(v))moves.push((v.charCodeAt(1)-97)*19+v.charCodeAt(0)-97);else throw Error('无效棋谱坐标：'+v);c=3-c;}return initial?{moves,komi,initial}:{moves,komi};
 }
 
 export function candidateIndex(m){return m.x===-1&&m.y===-1?-1:Number.isInteger(m.x)&&Number.isInteger(m.y)&&m.x>=0&&m.x<19&&m.y>=0&&m.y<19?m.y*19+m.x:null;}
@@ -24,7 +36,8 @@ export function packAnalysis(a,meta={}){
 }
 
 export function validateArchive(o){
- if(!o||o.format!=='go19-analysis'||o.version!==1||o.boardSize!==19||o.rules!=='chinese'||!Number.isFinite(o.komi)||Math.abs(o.komi)>100)throw Error('不支持的分析文件格式');
+ if(!o||o.format!=='go19-analysis'||![1,2].includes(o.version)||o.boardSize!==19||o.rules!=='chinese'||!Number.isFinite(o.komi)||Math.abs(o.komi)>100)throw Error('不支持的分析文件格式');
+ if(o.version===2&&!o.initial)throw Error('缺少初始局面');if(o.version===1&&o.initial)throw Error('初始局面需要新版分析文件');const initial=o.version===2?initialOf([initialPosition(o.initial)]):null;
  if(!Array.isArray(o.moves)||o.moves.length>2000||!o.moves.every(i=>Number.isInteger(i)&&i>=-1&&i<361))throw Error('棋谱落点无效');
  if(![16,32,64,128].includes(o.settings?.visits)||!['webgpu','wasm','cpu'].includes(o.settings?.backend))throw Error('分析设置无效');
  if(!Array.isArray(o.positions)||o.positions.length!==o.moves.length+1)throw Error('局面数不匹配');
@@ -35,5 +48,5 @@ export function validateArchive(o){
   for(const [k,n,min,max] of [['ownership',361,-1,1],['ownershipStdev',361,0,2],['policy',362,-1,1]])if(a[k]!==null&&!numericArray(a[k],n,min,max))throw Error('分析数组无效：'+k);
   return a;
  });
- return {...o,positions,cursor:Number.isInteger(o.cursor)?Math.max(0,Math.min(o.moves.length,o.cursor)):0};
+ return {...o,...(initial?{initial}:{}),positions,cursor:Number.isInteger(o.cursor)?Math.max(0,Math.min(o.moves.length,o.cursor)):0};
 }

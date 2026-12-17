@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {gradeMove,parseSgf,candidateIndex} from './mini/review.mjs';
-import {fresh,play,sgf} from './mini/rules.mjs';
+import {fresh,play,sgf,initialPosition,initialOf} from './mini/rules.mjs';
 test('scores use mover perspective and are bounded',()=>{assert.equal(gradeMove({lead:1,win:.6},{lead:-2,win:.4},1).score,70);assert.equal(gradeMove({lead:-1,win:.4},{lead:2,win:.6},2).score,70);assert.equal(gradeMove({lead:1,win:.6},{lead:2,win:.7},1).score,100);assert.equal(gradeMove({lead:20,win:.9},{lead:0,win:.5},1).score,0);assert.equal(gradeMove(null,{},1),null);assert.ok(Math.abs(gradeMove({lead:0,win:.6},{lead:1,win:.4},2).winDelta-20)<1e-8);});
 test('SGF main line, escapes, passes and komi',()=>{assert.deepEqual(parseSgf("(;GM[1]SZ[19]KM[6.5]C[a\\]b];B[dd](;W[pq];B[])(;W[aa]))"),{moves:[60,319,-1],komi:6.5});const h=[fresh()];for(const i of [0,20,-1,40])h.push(play(h.at(-1),i));assert.deepEqual(parseSgf(sgf(h)),{moves:[0,20,-1,40],komi:7.5});});
-test('reject unsupported SGF and malformed coordinates',()=>{for(const s of ['(;SZ[9];B[aa])','(;AB[aa];B[bb])','(;SZ[19];W[aa])','(;B[zz])','(;B[aa]'])assert.throws(()=>parseSgf(s));});
+test('reject unsupported SGF and malformed coordinates',()=>{for(const s of ['(;SZ[9];B[aa])','(;B[aa];AB[bb])','(;AB[aa]AW[aa])','(;SZ[19];W[aa])','(;B[zz])','(;B[aa]'])assert.throws(()=>parseSgf(s));});
 test('candidate coordinate conversion',()=>{assert.equal(candidateIndex({x:3,y:3}),60);assert.equal(candidateIndex({x:-1,y:-1}),-1);assert.equal(candidateIndex({x:19,y:0}),null);});
 
 import {packAnalysis,validateArchive} from './mini/review.mjs';
@@ -52,4 +52,23 @@ test('HumanSL checkpoint resumes exact sampled game and rejects corrupt rows',()
  assert.equal(restoreHumanCheckpoint(saved,key+'x',items),null);
  assert.equal(restoreHumanCheckpoint({...saved,at:2},key,items),null);
  assert.equal(restoreHumanCheckpoint({...saved,rows:{1:[[-1]],2:[]}},key,items),null);
+});
+
+test('setup roots round trip without inventing moves, support white first and preserve actual captures',()=>{
+ const board=Array(361).fill(0);board[0]=1;board[1]=2;board[19]=0;
+ const initial={board,turn:2},root=initialPosition(initial),line=[root];
+ line.push(play(root,19));assert.equal(line.at(-1).board[0],0);assert.equal(line.at(-1).captures[2],1);
+ line.push(play(line.at(-1),40));assert.equal(line[1].move.c,2);assert.equal(line[2].move.c,1);
+ const text=sgf(line);assert.match(text,/PL\[W\]AB\[aa\]AW\[ba\];W\[ab\];B\[cc\]/);
+ assert.deepEqual(parseSgf(text),{moves:[19,40],komi:7.5,initial});
+ assert.deepEqual(initialOf([initialPosition(initial)]),initial);
+ assert.throws(()=>initialPosition({board:Array(361).fill(1),turn:1}));
+ assert.throws(()=>parseSgf('(;SZ[19]AB[aa]PL[W];B[bb])'));
+ const range=parseSgf('(;SZ[19]AB[aa:bb]AW[ss]PL[W];W[rr])');assert.equal(range.initial.board.filter(c=>c===1).length,4);
+});
+test('version 2 archive carries validated setup board while legacy archive remains supported',()=>{
+ const board=Array(361).fill(0);board[40]=1;const initial={board,turn:2};
+ const a={format:'go19-analysis',version:2,boardSize:19,rules:'chinese',komi:7.5,settings:{visits:32,backend:'wasm'},moves:[60],initial,positions:[null,null],cursor:1};
+ assert.deepEqual(validateArchive(a).initial,initial);
+ assert.throws(()=>validateArchive({...a,version:1}));assert.throws(()=>validateArchive({...a,initial:null}));assert.throws(()=>validateArchive({...a,initial:{board:[1],turn:2}}));
 });
