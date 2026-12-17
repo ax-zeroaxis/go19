@@ -3,13 +3,46 @@ import {gradeMove,parseSgf,candidateIndex,packAnalysis,validateArchive} from './
 import {performance,calibrationSample,addReference,estimate,rankLabels} from './strength.mjs';
 import {pickIndices,fitHuman,profiles as humanProfiles,humanCheckpointKey,restoreHumanCheckpoint} from './human-strength.mjs';
 const $=id=>document.getElementById(id), canvas=$('board'), ctx=canvas.getContext('2d');
+// The setup board is independent of the alternating-move review.
 const KEY='go19-v1';let history=[fresh()],human=1,dead=new Set(),result='',selected=null,worker=null,ready=false,busy=false,loading=false,seq=0,active=0,lastEval=null,message='',backendUsed='',timer=0,hint=null,searchMode='move';
 const settings=()=>({visits:$('visits').value,backend:$('backend').value,doubleTap:$('doubleTap').checked,showEval:$('showEval').checked});
 let importStatus='',importToken=0;let review=false, future=[], reviewKomi=7.5, gameSnapshot=null, reviewQueue=[], reviewIndex=0, reviewHint=false;
-const REVIEW_KEY='go19-review-v1', reviewCache=new Map();
+const REVIEW_KEY='go19-review-v1', reviewCache=new Map(), SETUP_KEY='go19-setup-v1';
+let setup=false, setupSnapshot=null, setupState=null, setupUndo=[], setupTool=1;
+try{const o=JSON.parse(localStorage.getItem(SETUP_KEY)||'null');if(o&&Array.isArray(o.board)&&o.board.length===A&&o.board.every(x=>[0,1,2].includes(x))&&[1,2].includes(o.turn)&&Number.isFinite(o.komi)&&Math.abs(o.komi)<=100)setupState={...fresh(),board:o.board,turn:o.turn,komi:o.komi};}catch{}
+$('mode').insertAdjacentHTML('afterend','<button id="setupToggle" hidden>自由摆子</button>');
+canvas.parentElement.insertAdjacentHTML('beforebegin',`<div id="setupTools" hidden style="margin-bottom:9px"><div class="actions" role="group" aria-label="摆子工具"><button id="setupBlack" aria-pressed="true">● 黑子</button><button id="setupWhite" aria-pressed="false">○ 白子</button><button id="setupErase" aria-pressed="false">擦除</button></div><div class="actions" style="margin-top:7px;align-items:center"><label style="flex:1;font-size:13px">分析时轮到 <select id="setupTurn" style="padding:6px;border:1px solid var(--line);border-radius:6px;background:white"><option value="1">黑棋</option><option value="2">白棋</option></select></label><button id="setupKomiReset">取当前棋谱局面</button></div></div>`);
+$('reviewPanel').insertAdjacentHTML('beforebegin',`<section id="setupPanel" hidden class="reviewPanel"><div class="reviewHeading"><b>自由局面分析</b><small id="setupKomi"></small></div><div class="reviewResult"><b id="setupEval">尚未分析</b><p id="setupDetail" class="note"></p></div><div class="actions"><button id="setupAnalyze" class="primary">分析当前局面</button><button id="setupStop">停止</button><button id="setupClear">清空棋盘</button></div><p class="note">点击棋盘放置所选颜色，或擦除棋子。不自动提子，不记录手顺；分析时不考虑历史劫争。自由局面与原棋谱分开保存。</p></section>`);
+function rememberSetup(){setupUndo.push({state:s(),komi:reviewKomi});if(setupUndo.length>200)setupUndo.shift();}
+function setSetupBoard(state,komi=reviewKomi){history=[{...fresh(),board:state.board.slice(),turn:state.turn}];future=[];reviewKomi=komi;selected=null;hint=null;reviewHint=false;message='';save();render();}
+function enterSetup(){if(!review||setup)return;if(busy||loading)stop();save();importToken++;setupSnapshot={history,future,reviewKomi};setup=true;setupUndo=[];const state=setupState||{...s(),komi:reviewKomi};setSetupBoard(state,state.komi);try{sessionStorage.setItem('go19-setup-active','1');}catch{}}
+function exitSetup(){if(!setup)return;if(busy||loading)stop();save();setup=false;({history,future,reviewKomi}=setupSnapshot);setupSnapshot=null;setupUndo=[];selected=null;hint=null;reviewHint=false;message='';try{sessionStorage.setItem('go19-setup-active','0');}catch{}render();}
+function setupHasNoLiberties(){const b=s().board,seen=new Set();for(let i=0;i<A;i++){if(!b[i]||seen.has(i))continue;const g=group(b,i);if(!g.libs.size)return true;g.stones.forEach(p=>seen.add(p));}return false;}
+function editSetup(i){if(!setup||busy||loading||s().board[i]===setupTool)return;rememberSetup();const board=s().board.slice();board[i]=setupTool;setSetupBoard({...s(),board});}
+function setupSgf(){const letter='abcdefghijklmnopqrs',point=i=>'['+letter[i%N]+letter[Math.floor(i/N)]+']';const b=s().board;return '(;GM[1]FF[4]CA[UTF-8]SZ[19]RU[Chinese]KM['+reviewKomi+']PL['+(s().turn===1?'B':'W')+']'+[1,2].map(c=>{const pts=b.flatMap((v,i)=>v===c?[point(i)]:[]);return pts.length?(c===1?'AB':'AW')+pts.join(''):'';}).join('')+')';}
+$('setupToggle').onclick=()=>setup?exitSetup():enterSetup();
+for(const [id,c] of [['setupBlack',1],['setupWhite',2],['setupErase',0]])$(id).onclick=()=>{if(!setup||busy||loading)return;setupTool=c;render();};
+$('setupTurn').onchange=()=>{if(!setup||busy||loading)return;rememberSetup();setSetupBoard({...s(),turn:Number($('setupTurn').value)});};
+$('setupKomiReset').onclick=()=>{if(!setup||busy||loading||!confirm('以原棋谱当前局面替换自由摆子棋盘？'))return;rememberSetup();setSetupBoard(setupSnapshot.history.at(-1),setupSnapshot.reviewKomi);};
+$('setupClear').onclick=()=>{if(!setup||busy||loading||!confirm('清空自由摆子棋盘？'))return;rememberSetup();setSetupBoard({...fresh(),turn:s().turn});};
+$('setupAnalyze').onclick=()=>{if(setup&&!busy&&!loading)requestReview([0]);};
+$('setupStop').onclick=()=>{stop();message='已停止分析。';render();};
+function renderSetup(){
+ const a=cached(history,0),invalid=setupHasNoLiberties(),locked=busy||loading;
+ $('blackName').textContent='黑棋';$('whiteName').textContent='白棋';$('blackCaps').textContent=s().board.filter(c=>c===1).length+' 子';$('whiteCaps').textContent=s().board.filter(c=>c===2).length+' 子';$('turn').textContent='自由摆子';
+ $('status').textContent=message||(busy?'正在分析自由局面…':loading?'正在加载 AI…':invalid?'存在无气棋块，可继续摆子；分析前请修正。':'点击棋盘：'+(setupTool===1?'放黑子':setupTool===2?'放白子':'擦除棋子'));
+ for(const [id,c] of [['setupBlack',1],['setupWhite',2],['setupErase',0]]){const b=$(id);b.classList.toggle('primary',setupTool===c);b.setAttribute('aria-pressed',String(setupTool===c));b.disabled=locked;}
+ $('setupTurn').value=String(s().turn);$('setupTurn').disabled=locked;$('setupKomiReset').disabled=locked;
+ $('undo').textContent='撤销摆子';$('undo').disabled=locked||!setupUndo.length;$('hint').disabled=locked||invalid;$('hint').textContent=reviewHint?'隐藏一选':'AI 一选';hint=reviewHint&&a?a.best:null;
+ $('hintText').textContent=a?(a.best===null?'无推荐落点':'当前一选：'+coords(a.best)):'分析后显示推荐落点';
+ $('setupAnalyze').disabled=locked||invalid;$('setupStop').disabled=!locked;$('setupClear').disabled=locked;
+ $('setupKomi').textContent='白贴 '+reviewKomi+' 目';$('setupEval').textContent=a?'黑胜率 '+(a.win*100).toFixed(1)+'% · '+(a.lead>=0?'黑':'白')+'领先 '+Math.abs(a.lead).toFixed(1)+' 目':'尚未分析';
+ $('setupDetail').textContent=invalid?'请擦除无气棋块后再分析。':a?'搜索 '+a.visits+' 次 · '+(s().turn===1?'黑':'白')+'先':'选择行棋方，再点击分析。';
+ $('eval').hidden=true;draw();
+}
 const s=()=>history.at(-1), scoring=()=>!review&&s().passes>=2&&!result;
 const fullLine=()=>history.concat(future);
-const reviewKey=(line,n)=>[$('visits').value,$('backend').value,reviewKomi,line.slice(1,n+1).map(h=>h.move.i).join(',')].join('|');
+const reviewKey=(line,n)=>setup?['setup',$('visits').value,$('backend').value,reviewKomi,line[0].turn,line[0].board.join('')].join('|'):[$('visits').value,$('backend').value,reviewKomi,line.slice(1,n+1).map(h=>h.move.i).join(',')].join('|');
 const cached=(line,n)=>reviewCache.get(reviewKey(line,n));
 const complete=(line,n)=>{const a=cached(line,n);return !!a&&Array.isArray(a.candidates)&&Array.isArray(a.ownership);};
 const moveGrade=(line,n)=>n>0?gradeMove(cached(line,n-1),cached(line,n),line[n].move.c):null;
@@ -17,6 +50,7 @@ function replay(moves){const line=[fresh()];for(const i of moves){const next=pla
 function setReviewLine(line,cursor=line.length-1,komi=7.5){history=line.slice(0,cursor+1);future=line.slice(cursor+1);reviewKomi=komi;selected=null;hint=null;reviewHint=false;lastEval=null;message='';}
 function switchReview(resume=false){
   importToken++;importStatus='';
+  if(setup)exitSetup();
   if(busy||loading)stop();
   if(!review){
     gameSnapshot={history,human,dead,result,lastEval};
@@ -36,10 +70,11 @@ function goReview(n){
 }
 function requestReview(indices){
   if(!review||busy)return;
+  if(setup&&setupHasNoLiberties()){message='请先修正无气棋块。';render();return;}
   const line=fullLine();reviewQueue=[...new Set(indices)].filter(n=>n>=0&&n<line.length&&!complete(line,n));
   if(!reviewQueue.length){render();return;}if(!ready){init();return;}runReviewQueue();
 }
-function analyzeSelection(){const n=history.length-1;requestReview(n?[n-1,n]:[0]);}
+function analyzeSelection(){if(setup){requestReview([0]);return;}const n=history.length-1;requestReview(n?[n-1,n]:[0]);}
 function runReviewQueue(){
   if(!review||busy||loading||!ready)return;
   const line=fullLine();while(reviewQueue.length&&complete(line,reviewQueue[0]))reviewQueue.shift();
@@ -80,7 +115,7 @@ function renderHuman(){
  }
 }
 function runHuman(){
- if(!review||busy||loading)return;
+ if(!review||setup||busy||loading)return;
  const file=$('humanFile').files?.[0];if(!file)return;
  const line=fullLine(),moves=line.slice(1).map(h=>h.move.i),era=$('humanEra').value;
  const items=humanItems(moves),low=$('humanLowMemory').checked,allProfiles=humanProfiles(era),game=humanGameKey();
@@ -141,12 +176,15 @@ $('strengthClear').onclick=()=>{if(!confirm('清空本机全部实力参考样�
 
 function renderReview(){
   $('mode').textContent=review?'返回 AI 对局':'摆谱 / 复盘';
-  $('reviewPanel').hidden=!review;$('resign').hidden=review;$('new').hidden=review;
+  $('reviewPanel').hidden=!review||setup;$('resign').hidden=review;$('new').hidden=review;
+  $('setupToggle').hidden=!review;$('setupToggle').textContent=setup?'返回顺序摆谱':'自由摆子';$('setupTools').hidden=!setup;$('setupPanel').hidden=!setup;
+  $('confirm').hidden=setup;$('pass').hidden=setup;$('undo').textContent='悔棋';
+  if(setup){renderSetup();return;}
   if(!review)return;
   const line=fullLine(),n=history.length-1,a=cached(line,n),prev=n?cached(line,n-1):null,g=moveGrade(line,n);
   $('blackName').textContent='黑棋';$('whiteName').textContent='白棋';
   $('turn').textContent=n+' / '+(line.length-1)+' 手';
-  $('status').textContent=message||(busy?(searchMode==='human'?humanStatus:'正在分析第 '+reviewIndex+' 手后局面…'):loading?'AI 正在加载，可稍后分析。':(s().turn===1?'黑':'白')+'棋落子 · '+(selected!==null?'已选 '+coords(selected):'自由摆谱'));
+  $('status').textContent=message||(busy?(searchMode==='human'?humanStatus:'正在分析第 '+reviewIndex+' 手后局面…'):loading?'AI 正在加载，可稍后分析。':(s().turn===1?'黑':'白')+'棋落子 · '+(selected!==null?'已选 '+coords(selected):'顺序摆谱'));
   $('confirm').disabled=busy||selected===null;$('pass').disabled=busy;$('undo').disabled=busy||n===0;
   $('hint').disabled=busy;$('hint').textContent=reviewHint?'隐藏一选':'AI 一选';
   hint=reviewHint&&a?a.best:null;
@@ -167,7 +205,7 @@ function renderReview(){
   list.replaceChildren(frag);renderStrength();renderHuman();draw();
 }
 
-function save(){try{if(review){localStorage.setItem(REVIEW_KEY,JSON.stringify({moves:fullLine().slice(1).map(h=>h.move.i),cursor:history.length-1,komi:reviewKomi}));return;}localStorage.setItem(KEY,JSON.stringify({moves:history.slice(1).map(h=>h.move.i),human,result,dead:[...dead],settings:settings()}));}catch{}}
+function save(){try{if(setup){setupState={...s(),komi:reviewKomi};localStorage.setItem(SETUP_KEY,JSON.stringify({board:s().board,turn:s().turn,komi:reviewKomi}));return;}if(review){localStorage.setItem(REVIEW_KEY,JSON.stringify({moves:fullLine().slice(1).map(h=>h.move.i),cursor:history.length-1,komi:reviewKomi}));return;}localStorage.setItem(KEY,JSON.stringify({moves:history.slice(1).map(h=>h.move.i),human,result,dead:[...dead],settings:settings()}));}catch{}}
 function restore(){try{const o=JSON.parse(localStorage.getItem(KEY));if(!o)return;let h=[fresh()];for(const i of o.moves||[]){if(h.at(-1).passes>=2)break;const n=play(h.at(-1),i);if(!n)break;h.push(n);}history=h;human=o.human===2?2:1;$('human').value=human;result=typeof o.result==='string'?o.result:'';dead=new Set((o.dead||[]).filter(i=>Number.isInteger(i)&&i>=0&&i<A&&s().board[i]));for(const k of ['visits','backend'])if(o.settings?.[k]&&[...$(k).options].some(x=>x.value===o.settings[k]))$(k).value=o.settings[k];for(const k of ['doubleTap','showEval'])if(typeof o.settings?.[k]==='boolean')$(k).checked=o.settings[k];}catch{}}
 let geom={pad:0,step:0,w:0};function draw(){const w=canvas.getBoundingClientRect().width;if(!w)return;const d=Math.min(3,window.devicePixelRatio||1);canvas.width=Math.round(w*d);canvas.height=Math.round(w*d);ctx.setTransform(d,0,0,d,0,0);const pad=w*.061,step=(w-2*pad)/18;geom={pad,step,w};const p=i=>pad+i*step;const bg=ctx.createLinearGradient(0,0,w,w);bg.addColorStop(0,'#edc98a');bg.addColorStop(1,'#d9a963');ctx.fillStyle=bg;ctx.fillRect(0,0,w,w);ctx.strokeStyle='#69512c';ctx.lineWidth=.75;ctx.beginPath();for(let i=0;i<N;i++){ctx.moveTo(p(i),p(0));ctx.lineTo(p(i),p(18));ctx.moveTo(p(0),p(i));ctx.lineTo(p(18),p(i));}ctx.stroke();ctx.fillStyle='#514125';for(const x of [3,9,15])for(const y of [3,9,15]){ctx.beginPath();ctx.arc(p(x),p(y),Math.max(1.6,step*.11),0,2*Math.PI);ctx.fill();}ctx.font=Math.max(8,w*.023)+'px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';for(let i=0;i<N;i++){ctx.fillText('ABCDEFGHJKLMNOPQRST'[i],p(i),pad*.39);ctx.fillText('ABCDEFGHJKLMNOPQRST'[i],p(i),w-pad*.39);ctx.fillText(String(19-i),pad*.39,p(i));ctx.fillText(String(19-i),w-pad*.39,p(i));}
 const b=s().board,last=s().move?.i,score=(scoring()||result&&!result.endsWith('+R')&&s().passes>=2)?area(b,dead):null;for(let i=0;i<A;i++){const x=p(i%N),y=p(Math.floor(i/N));if(!b[i]){if(score?.owners[i]){ctx.fillStyle=score.owners[i]===1?'#2229':'#fff9';ctx.fillRect(x-step*.13,y-step*.13,step*.26,step*.26);}continue;}const r=step*.46;ctx.globalAlpha=dead.has(i)?.35:1;const g=ctx.createRadialGradient(x-r*.32,y-r*.38,r*.06,x,y,r);if(b[i]===1){g.addColorStop(0,'#585b56');g.addColorStop(.7,'#20221f');g.addColorStop(1,'#080a09');}else{g.addColorStop(0,'#fff');g.addColorStop(.7,'#f2f1e9');g.addColorStop(1,'#c3c0b4');}ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();ctx.strokeStyle=b[i]===1?'#121510':'#aaa79b';ctx.lineWidth=.5;ctx.stroke();ctx.globalAlpha=1;if(i===last){ctx.strokeStyle=b[i]===1?'#fff':'#353b32';ctx.lineWidth=1.4;ctx.beginPath();ctx.arc(x,y,step*.14,0,2*Math.PI);ctx.stroke();}if(dead.has(i)){ctx.strokeStyle='#a63d35';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(x-r*.6,y-r*.6);ctx.lineTo(x+r*.6,y+r*.6);ctx.moveTo(x+r*.6,y-r*.6);ctx.lineTo(x-r*.6,y+r*.6);ctx.stroke();}}if(selected!==null&&!b[selected]){const x=p(selected%N),y=p(Math.floor(selected/N));ctx.fillStyle=(review?s().turn:human)===1?'#1118':'#fffc';ctx.strokeStyle='#3e6650';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x,y,step*.44,0,Math.PI*2);ctx.fill();ctx.stroke();}if(hint!==null&&hint!==PASS&&!b[hint]&&!result&&!scoring()&&(review||s().turn===human)){const x=p(hint%N),y=p(Math.floor(hint/N));ctx.fillStyle='#277b47';ctx.strokeStyle='#fff8e7';ctx.lineWidth=1.7;ctx.beginPath();ctx.arc(x,y,step*.37,0,Math.PI*2);ctx.fill();ctx.stroke();ctx.font='bold '+Math.max(9,step*.48)+'px system-ui';ctx.fillStyle='#fff';ctx.fillText('1',x,y);}}
@@ -180,15 +218,15 @@ function init(){if(loading||ready)return;message='';loading=true;render();try{co
 function maybeAI(){if(review){runReviewQueue();return;}if(s().turn!==human)startSearch('move');}
 function startSearch(mode){if(busy||loading||!ready)return;if(mode==='review'?!review:review||result||scoring()||(mode==='hint')!==(s().turn===human))return;searchMode=mode;busy=true;active=++seq;message='';render();const line=mode==='review'?fullLine().slice(0,reviewIndex+1):history,h=line.at(-1),visits=Number($('visits').value);try{timer=setTimeout(()=>error('本次搜索超时'),120000);worker.postMessage({type:'katago:analyze',id:active,modelUrl,backend:$('backend').value,board:toEngine(h.board),previousBoard:line.length>1?toEngine(line.at(-2).board):undefined,previousPreviousBoard:line.length>2?toEngine(line.at(-3).board):undefined,currentPlayer:color(h.turn),moveHistory:line.slice(1).map(({move:{i,c}})=>({x:i===PASS?-1:i%N,y:i===PASS?-1:Math.floor(i/N),player:color(c)})),komi:mode==='review'?reviewKomi:7.5,rules:'chinese',visits,maxTimeMs:visits<=32?3000:visits===64?6000:10000,topK:mode==='review'?12:8,analysisPvLen:mode==='review'?20:undefined,batchSize:2,ownershipMode:mode==='review'?'tree':'none',conservativePass:false,nnRandomize:mode!=='review',reuseTree:mode!=='review'});}catch(e){error(e);}}
 function commit(i){if(review&&busy)return;const next=play(s(),i);if(!next){message='不能落在 '+coords(i)+'：可能是禁入点、打劫或已有棋子。';render();return;}if(review&&future.length){if(future[0].move.i===i){goReview(history.length);return;}if(!confirm('从这里继续摆谱？将替换后续着法。'))return;future=[];}history.push(next);hint=null;reviewHint=false;selected=null;dead.clear();message='';save();render();if(review){if($('autoReview').checked)analyzeSelection();}else maybeAI();}
-canvas.addEventListener('click',e=>{const r=canvas.getBoundingClientRect(),x=Math.round((e.clientX-r.left-geom.pad)/geom.step),y=Math.round((e.clientY-r.top-geom.pad)/geom.step);if(x<0||x>=N||y<0||y>=N)return;const i=y*N+x;if(scoring()){if(s().board[i]){const g=group(s().board,i).stones,remove=dead.has(i);g.forEach(p=>remove?dead.delete(p):dead.add(p));save();render();}return;}if(busy||(!review&&(!ready||loading||result||s().turn!==human)))return;if(!play(s(),i)){selected=null;message='这里不能落子。';render();return;}message='';if(!$('doubleTap').checked||selected===i)commit(i);else{selected=i;render();}});
+canvas.addEventListener('click',e=>{const r=canvas.getBoundingClientRect(),x=Math.round((e.clientX-r.left-geom.pad)/geom.step),y=Math.round((e.clientY-r.top-geom.pad)/geom.step);if(x<0||x>=N||y<0||y>=N)return;const i=y*N+x;if(setup){editSetup(i);return;}if(scoring()){if(s().board[i]){const g=group(s().board,i).stones,remove=dead.has(i);g.forEach(p=>remove?dead.delete(p):dead.add(p));save();render();}return;}if(busy||(!review&&(!ready||loading||result||s().turn!==human)))return;if(!play(s(),i)){selected=null;message='这里不能落子。';render();return;}message='';if(!$('doubleTap').checked||selected===i)commit(i);else{selected=i;render();}});
 $('hint').onclick=()=>{if(review){reviewHint=!reviewHint;render();if(reviewHint)requestReview([history.length-1]);return;}if(hint!==null){hint=null;render();return;}startSearch('hint');};
 $('confirm').onclick=()=>{if(selected!==null&&!busy&&(review||ready&&s().turn===human&&!result&&!scoring()))commit(selected);};$('pass').onclick=()=>{if(!busy&&(review||ready&&s().turn===human&&!result&&!scoring())&&confirm('确定停一手？'))commit(PASS);};
-$('undo').onclick=()=>{if(review){goReview(history.length-2);return;}if(history.length===1&&!result)return;hint=null;const wasBusy=busy||loading;if(wasBusy)stop();result='';dead.clear();selected=null;lastEval=null;message='';if(history.length>1){history.pop();while(history.length>1&&s().turn!==human)history.pop();}save();render();if(!ready)init();else maybeAI();};
+$('undo').onclick=()=>{if(setup){if(!busy&&!loading&&setupUndo.length){const {state,komi}=setupUndo.pop();setSetupBoard(state,komi);}return;}if(review){goReview(history.length-2);return;}if(history.length===1&&!result)return;hint=null;const wasBusy=busy||loading;if(wasBusy)stop();result='';dead.clear();selected=null;lastEval=null;message='';if(history.length>1){history.pop();while(history.length>1&&s().turn!==human)history.pop();}save();render();if(!ready)init();else maybeAI();};
 $('resign').onclick=()=>{if(result||scoring()||!confirm('确定认输？'))return;if(busy||loading)stop();result=human===1?'W+R':'B+R';hint=null;selected=null;message='';save();render();};
 $('finish').onclick=()=>{if(!scoring())return;const v=area(s().board,dead).lead;result=(v>0?'B+':'W+')+Math.abs(v);message='';save();render();};
 $('resume').onclick=()=>{if(!scoring())return;hint=null;while(history.length>1&&s().move?.i===PASS)history.pop();dead.clear();selected=null;message='';save();render();if(!ready)init();else maybeAI();};
 $('new').onclick=()=>{if(history.length>1&&!confirm('开始新对局？当前棋谱将被替换。'))return;if(busy||loading)stop();history=[fresh()];hint=null;human=Number($('human').value);result='';dead.clear();selected=null;lastEval=null;message='';save();render();if(!ready)init();else maybeAI();};
-$('retry').onclick=()=>{stop();init();};$('backend').onchange=()=>{save();stop();init();};for(const k of ['visits','doubleTap','showEval'])$(k).onchange=()=>{if(review&&k==='visits'&&(busy||loading))stop();save();render();if(review&&k==='visits'&&$('autoReview').checked)analyzeSelection();};$('export').onclick=()=>{const b=new Blob([sgf(review?fullLine():history,result,review?reviewKomi:7.5)],{type:'application/x-go-sgf;charset=utf-8'}),u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download='go19-'+new Date().toISOString().slice(0,10)+'.sgf';a.click();setTimeout(()=>URL.revokeObjectURL(u),2000);};
+$('retry').onclick=()=>{stop();init();};$('backend').onchange=()=>{save();stop();init();};for(const k of ['visits','doubleTap','showEval'])$(k).onchange=()=>{if(review&&k==='visits'&&(busy||loading))stop();save();render();if(review&&!setup&&k==='visits'&&$('autoReview').checked)analyzeSelection();};$('export').onclick=()=>{const b=new Blob([setup?setupSgf():sgf(review?fullLine():history,result,review?reviewKomi:7.5)],{type:'application/x-go-sgf;charset=utf-8'}),u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download='go19-'+new Date().toISOString().slice(0,10)+'.sgf';a.click();setTimeout(()=>URL.revokeObjectURL(u),2000);};
 $('mode').onclick=()=>switchReview();
 $('reviewFirst').onclick=()=>goReview(0);$('reviewPrev').onclick=()=>goReview(history.length-2);$('reviewNext').onclick=()=>goReview(history.length);$('reviewLast').onclick=()=>goReview(fullLine().length-1);
 $('reviewSlider').onchange=e=>goReview(Number(e.target.value));
@@ -206,7 +244,7 @@ function downloadArchive(){
 }
 $('sampleGame').onclick=()=>{if(!review)return;try{const d=parseSgf("(;GM[1]FF[4]CA[UTF-8]SZ[19]RU[Chinese]KM[7.5]PB[AlphaGo]PW[Lee Sedol]DT[2016-03-13]RE[W+R]\n;B[pd];W[dp];B[cd];W[qp];B[op];W[oq];B[nq];W[pq];B[cn];W[fq];B[mp];W[po];B[iq];W[ec];B[hd];W[cg];B[ed];W[cj];B[dc];W[bp];B[nc];W[qi];B[ep];W[eo];B[dk];W[fp];B[ck];W[dj];B[ej];W[ei];B[fi];W[eh];B[fh];W[bj];B[fk];W[fg];B[gg];W[ff];B[gf];W[mc];B[md];W[lc];B[nb];W[id];B[hc];W[jg];B[pj];W[pi];B[oj];W[oi];B[ni];W[nh];B[mh];W[ng];B[mg];W[mi];B[nj];W[mf];B[li];W[ne];B[nd];W[mj];B[lf];W[mk];B[me];W[nf];B[lh];W[qj];B[kk];W[ik];B[ji];W[gh];B[hj];W[ge];B[he];W[fd];B[fc];W[ki];B[jj];W[lj];B[kh];W[jh];B[ml];W[nk];B[ol];W[ok];B[pk];W[pl];B[qk];W[nl];B[kj];W[ii];B[rk];W[om];B[pg];W[ql];B[cp];W[co];B[oe];W[rl];B[sk];W[rj];B[hg];W[ij];B[km];W[gi];B[fj];W[jl];B[kl];W[gl];B[fl];W[gm];B[ch];W[ee];B[eb];W[bg];B[dg];W[eg];B[en];W[fo];B[df];W[dh];B[im];W[hk];B[bn];W[if];B[gd];W[fe];B[hf];W[ih];B[bh];W[ci];B[ho];W[go];B[or];W[rg];B[dn];W[cq];B[pr];W[qr];B[rf];W[qg];B[qf];W[jc];B[gr];W[sf];B[se];W[sg];B[rd];W[bl];B[bk];W[ak];B[cl];W[hn];B[in];W[hp];B[fr];W[er];B[es];W[ds];B[ah];W[ai];B[kd];W[ie];B[kc];W[kb];B[gk];W[ib];B[qh];W[rh];B[qs];W[rs];B[oh];W[sl];B[of];W[sj];B[ni];W[nj];B[oo];W[jp])\n");loadSgf(d,'李世石 vs AlphaGo 第四局');}catch(e){importStatus='名局载入失败：'+e.message;render();}};
 $('analysisExport').onclick=()=>{if(review&&!busy)downloadArchive();};
-function prepareImport(){if(!review)return false;if(fullLine().length>1&&!confirm('替换当前摆谱？原 AI 对局不受影响。'))return false;importToken++;if(busy||loading)stop();return true;}
+function prepareImport(){if(!review||setup)return false;if(fullLine().length>1&&!confirm('替换当前摆谱？原 AI 对局不受影响。'))return false;importToken++;if(busy||loading)stop();return true;}
 function loadSgf(data,name='SGF'){const line=replay(data.moves);if(!prepareImport())return;setReviewLine(line,Math.min(1,line.length-1),data.komi);save();importStatus='已载入 '+name+' · '+data.moves.length+' 手。点击下一手翻谱，或逐手分析全谱。';render();}
 function loadArchive(data,name='JSON'){const line=replay(data.moves);if(!prepareImport())return;if(ready&&$('backend').value!==data.settings.backend)stop();$('visits').value=String(data.settings.visits);$('backend').value=data.settings.backend;setReviewLine(line,data.cursor,data.komi);data.positions.forEach((a,n)=>{if(a)reviewCache.set(reviewKey(line,n),a);});save();importStatus='已载入 '+name+' · '+data.moves.length+' 手，'+data.positions.filter(Boolean).length+' 个已分析局面。';render();}
 function loadText(text,name){const t=text.replace(/^\uFEFF/,'').trim();if(!t)throw Error('文件为空');if(t.startsWith('{'))loadArchive(validateArchive(JSON.parse(t)),name);else if(t.startsWith('('))loadSgf(parseSgf(t),name);else throw Error('文件不是 SGF 棋谱或 go19 分析 JSON，请检查是否下载成网页。');}
@@ -214,5 +252,5 @@ async function importFile(e){const input=e.target,f=input.files?.[0];input.value
 $('analysisImport').onchange=importFile;
 $('reviewImport').onchange=importFile;
 $('pasteImport').onclick=()=>{try{loadText($('importText').value,'粘贴的棋谱');}catch(e){importStatus='导入失败：'+e.message;render();}};
-restore();let resumeReview=false;try{resumeReview=sessionStorage.getItem('go19-review-active')==='1';}catch{}if(resumeReview){switchReview(true);const saved=readHuman(HUMAN_SAVE);if(saved?.game===humanGameKey()){if(['rank','preaz'].includes(saved.era))$('humanEra').value=saved.era;$('humanPanel').open=true;renderHuman();}}else render();if(typeof ResizeObserver!=='undefined')new ResizeObserver(draw).observe(canvas);else window.addEventListener('resize',draw);if(!review)init();
+restore();let resumeReview=false;try{resumeReview=sessionStorage.getItem('go19-review-active')==='1';}catch{}if(resumeReview){switchReview(true);let resumeSetup=false;try{resumeSetup=sessionStorage.getItem('go19-setup-active')==='1';}catch{}if(resumeSetup)enterSetup();const saved=readHuman(HUMAN_SAVE);if(!setup&&saved?.game===humanGameKey()){if(['rank','preaz'].includes(saved.era))$('humanEra').value=saved.era;$('humanPanel').open=true;renderHuman();}}else render();if(typeof ResizeObserver!=='undefined')new ResizeObserver(draw).observe(canvas);else window.addEventListener('resize',draw);if(!review)init();
 if('serviceWorker'in navigator){navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{reg.update().catch(()=>{});return navigator.serviceWorker.ready;}).then(()=>{$('offline').textContent='离线文件已缓存';navigator.storage?.persist?.().catch(()=>{});}).catch(()=>{$('offline').textContent='离线缓存失败，需联网';});}else $('offline').textContent='此浏览器不支持离线安装';
